@@ -1,0 +1,57 @@
+# Dependencies
+node_modules/
+
+# Logs
+*.log
+npm-debug.log*
+
+# Environment variables
+.env
+.env.local
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Temporary files
+*.tmp
+.tmp/
+
+# Job archive — stored in jobs-archive-private repo, not here
+.github/data/archive/
+
+# Legacy enriched descriptions — superseded by chunked files seeded from jobs-data-2026
+# INF-7: aggregator only uses -1/-2 chunks (seed step). Legacy file must not be committed.
+.github/data/descriptions-enriched.jsonl
+
+# Enriched description chunks are seeded from R2/jobs-data at runtime.
+# Keeping them tracked in aggregator HEAD bloats checkout without improving recovery.
+.github/data/descriptions-enriched-*.jsonl
+
+# Tag history is seeded from R2/GitHub at runtime.
+.github/data/tag-history.jsonl
+
+# All description sidecars are runtime-seeded from R2/jobs-data.
+# They are needed locally during runs, but not as tracked source files in AGG HEAD.
+.github/data/descriptions-*.jsonl
+
+# Rolling filtered samples are an audit artifact, persisted via R2 when needed.
+.github/data/filtered-samples.jsonl.github/data/all_jobs.json
+.github/data/dedupe-store.json
+# Phase 1 cleanup: data files untracked (in R2 or unused)
+.github/data/filtered_jobs.json
+.github/data/metrics/
+.github/data/wd-totals-cache.json
+.github/data/ZJP_SNAPSHOT.json
+.github/data/jobs-metadata.json
+
+# INF-REPOCLEANUP-1: data files belong in Storage, not git
+.github/data/*
+!.github/data/.gitkeep
+__pycache__/

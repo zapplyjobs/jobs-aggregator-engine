@@ -1,0 +1,186 @@
+name: Fetch Custom Supplemental
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 */2 * * *'  # GHA FALLBACK only (AGG-SLOW-LANE-1); PRIMARY = CF Worker dispatch ~every 10 min (observed 2026-09-06) per INF_CONTRACT cron governance
+
+concurrency:
+  group: fetch-custom-supplemental
+  cancel-in-progress: false
+
+jobs:
+  fetch-custom-supplemental:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15  # Google (~3min) + Microsoft (~2min) + Apple (~30s) + ByteDance (~2s) + Qualcomm (~4min: 75 search pages + capped details)
+    permissions:
+      contents: read
+
+    env:
+      SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+      SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+      NODE_OPTIONS: --max-old-space-size=4096
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.ref_name }}
+          fetch-depth: 1
+          submodules: recursive
+          token: ${{ secrets.GH_PAT }}
+
+      - name: Install transcrypt
+        run: |
+          curl -sSL https://raw.githubusercontent.com/elasticdog/transcrypt/5effa13/transcrypt -o /tmp/transcrypt
+          chmod +x /tmp/transcrypt
+          sudo mv /tmp/transcrypt /usr/local/bin/transcrypt
+
+      - name: Unlock encrypted files
+        run: |
+          echo "Y" | transcrypt --cipher aes-256-cbc --password "$TRANSCRYPT_PASSWORD" --force
+          git checkout -- .
+          git submodule foreach --recursive '
+            echo "Y" | transcrypt --cipher aes-256-cbc --password "'"$TRANSCRYPT_PASSWORD"'" --force 2>/dev/null || true
+            rm -f "$(git rev-parse --git-dir)/index" 2>/dev/null || true
+            git checkout HEAD -- . 2>/dev/null || true
+          ' || true
+        env:
+          TRANSCRYPT_PASSWORD: ${{ secrets.TRANSCRYPT_PASSWORD }}
+
+
+      - name: Fix submodule index
+        run: |
+          git submodule sync --recursive
+          git submodule update --init --force --recursive
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Create data directory
+        run: mkdir -p .github/data
+
+      # AGG-SB-SIDECAR-CHUNK-1: list-driven seed (chunk-aware) — extracted per
+      # AGG-SEEDSTEP-EXTRACT-1; replaces the fixed single-name loop.
+      - name: Seed description sidecars from R2
+        run: node .github/scripts/seed-custom-sidecars.js
+        env:
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
+
+      - name: Seed previous supplemental jobs from R2 (for incremental state)
+        run: |
+          node -e "
+          const { createR2Client } = require('./.github/scripts/aggregator/lib/storage/r2-client');
+          async function main() {
+            const r2 = createR2Client({ prefix: 'data/' });
+            const result = await r2.downloadToFile('supplemental-custom-jobs.json', '.github/data/supplemental-custom-jobs.json');
+            if (result) { console.log('R2_OK'); } else { process.exit(1); }
+          }
+          main().catch(() => process.exit(1));
+          " && echo "Seeded previous supplemental jobs" || echo "No previous supplemental jobs (first run)"
+        env:
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
+
+      - name: Seed starbucks cursor from R2 (AGG-PCSX-SLOWCADENCE-ADAPTER-1)
+        run: |
+          node -e "
+          const { createR2Client } = require('./.github/scripts/aggregator/lib/storage/r2-client');
+          async function main() {
+            const r2 = createR2Client({ prefix: 'data/' });
+            const result = await r2.downloadToFile('starbucks-cursor.json', '.github/data/starbucks-cursor.json');
+            if (result) { console.log('R2_OK'); } else { process.exit(1); }
+          }
+          main().catch(() => process.exit(1));
+          " && echo "Seeded starbucks cursor" || echo "No starbucks cursor yet (first run)"
+        env:
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
+
+      - name: Fetch custom supplemental lane
+        run: node .github/scripts/fetch-supplemental-custom.js
+        env:
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
+
+      - name: Verify output files
+        run: |
+          test -f .github/data/supplemental-custom-jobs.json
+          test -f .github/data/supplemental-custom-metadata.json
+          python3 - <<'PY'
+          import json
+          jobs = json.load(open('.github/data/supplemental-custom-jobs.json'))
+          meta = json.load(open('.github/data/supplemental-custom-metadata.json'))
+          assert isinstance(jobs, list)
+          assert meta.get('source') == 'custom'
+          assert meta.get('schema') in ('supplemental-lane-v1', 'supplemental-lane-v2')  # v2 = AGG-LANE-SCHEMA-CONTRACT-1
+          assert meta.get('lane_name') == 'custom'
+          contract = meta.get('publish_contract') or {}
+          assert contract.get('blocks_fast_publish') is False
+          assert contract.get('included_in_main_all_jobs') is False
+          assert contract.get('merge_mode') == 'separate_artifact'
+          assert contract.get('visibility') == 'snapshot_only'
+          declared = set(meta.get('sources', {}).keys())
+          assert declared <= {'google','microsoft','apple','bytedance','amazon','qualcomm','starbucks'}, f"unexpected sources: {declared}"
+          print('jobs', len(jobs))
+          print('sources', meta['sources'])
+          PY
+
+      - name: Display custom supplemental summary
+        if: always()
+        run: |
+          cat .github/data/supplemental-custom-metadata.json | jq .
+
+
+      - name: Upload starbucks cursor to R2 (AGG-PCSX-SLOWCADENCE-ADAPTER-1)
+        if: always()
+        continue-on-error: true
+        run: |
+          if [ -f .github/data/starbucks-cursor.json ]; then
+            node -e "
+            const { createR2Client } = require('./.github/scripts/aggregator/lib/storage/r2-client');
+            const fs = require('fs');
+            async function main() {
+              const r2 = createR2Client({ prefix: 'data/' });
+              const ok = await r2.uploadRaw('starbucks-cursor.json', fs.readFileSync('.github/data/starbucks-cursor.json', 'utf8'), 'application/json');
+              if (!ok) process.exit(1);
+              console.log('R2_OK: starbucks-cursor.json');
+            }
+            main().catch((e) => { console.error(e.message); process.exit(1); });
+            "
+          fi
+        env:
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
+
+      - name: "Dual-write to Supabase Storage (R2-elim)"
+        if: always()  # INF-R2ELIM-CASCADE-MISS-1: must run even when fetch script fails on R2 publish (bucket deleted) — local files exist before R2 crash
+        continue-on-error: true
+        run: |
+          BASE="https://xxmhgagpbxjflajoaahy.supabase.co/storage/v1/object/pipeline-data"
+          for f in supplemental-custom-jobs.json supplemental-custom-metadata.json; do
+            if [ -f ".github/data/$f" ]; then
+              curl -sf -X PUT -H "Authorization: Bearer $SUPABASE_SERVICE_ROLE_KEY" \
+                -H "apikey: $SUPABASE_SERVICE_ROLE_KEY" -H "Content-Type: application/json" \
+                --data-binary @".github/data/$f" "$BASE/$f" && echo "$f: OK" || echo "$f: FAIL"
+            fi
+          done
+        env:
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}

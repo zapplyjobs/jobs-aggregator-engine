@@ -1,0 +1,139 @@
+name: Fetch Oracle Supplemental
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '*/15 * * * *'  # GHA FALLBACK (AGG-ORACLE-DESC-1; external dispatcher stopped 2026-07-12). PRIMARY = CF Worker dispatch ~every 10-15 min (observed 2026-09-06).
+concurrency:
+  group: fetch-oracle-supplemental
+  cancel-in-progress: false
+
+jobs:
+  fetch-oracle-supplemental:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+
+    env:
+      SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+      SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+      NODE_OPTIONS: --max-old-space-size=4096
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.ref_name }}
+          fetch-depth: 1
+          submodules: recursive
+          token: ${{ secrets.GH_PAT }}
+
+      - name: Install transcrypt
+        run: |
+          curl -sSL https://raw.githubusercontent.com/elasticdog/transcrypt/5effa13/transcrypt -o /tmp/transcrypt
+          chmod +x /tmp/transcrypt
+          sudo mv /tmp/transcrypt /usr/local/bin/transcrypt
+
+      - name: Unlock encrypted files
+        run: |
+          echo "Y" | transcrypt --cipher aes-256-cbc --password "$TRANSCRYPT_PASSWORD" --force
+          git checkout -- .
+          git submodule foreach --recursive '
+            echo "Y" | transcrypt --cipher aes-256-cbc --password "'"$TRANSCRYPT_PASSWORD"'" --force 2>/dev/null || true
+            rm -f "$(git rev-parse --git-dir)/index" 2>/dev/null || true
+            git checkout HEAD -- . 2>/dev/null || true
+          ' || true
+        env:
+          TRANSCRYPT_PASSWORD: ${{ secrets.TRANSCRYPT_PASSWORD }}
+
+
+      - name: Fix submodule index
+        run: |
+          git submodule sync --recursive
+          git submodule update --init --force --recursive
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Create data directory
+        run: mkdir -p .github/data
+      - name: Seed Oracle cache and board snapshot from R2
+        run: |
+          node -e "
+          const { createR2Client } = require('./.github/scripts/aggregator/lib/storage/r2-client');
+          const fs = require('fs');
+          async function downloadMaybe(r2, key, file) {
+            const result = await r2.downloadToFile(key, file);
+            console.log((result ? 'R2_OK' : 'R2_MISS') + ' ' + key);
+          }
+          async function main() {
+            const r2 = createR2Client({ prefix: 'data/' });
+            await downloadMaybe(r2, 'descriptions-oracle.jsonl', '.github/data/descriptions-oracle.jsonl');
+            await downloadMaybe(r2, 'supplemental-oracle-metadata.json', '.github/data/supplemental-oracle-metadata.json'); // AGG-ORACLE-SIDECAR-BIMODAL-1: prior total for the partial-list guard
+          }
+          main().catch(() => process.exit(1));
+          " && echo "✅ Seeded Oracle cache/snapshot" || echo "⚠️ Oracle R2 seed incomplete"
+        env:
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
+
+
+      - name: Fetch Oracle supplemental lane
+        run: node .github/scripts/fetch-supplemental-oracle.js
+        env:
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
+
+      - name: Verify output files
+        run: |
+          test -f .github/data/supplemental-oracle-jobs.json
+          test -f .github/data/supplemental-oracle-metadata.json
+          python3 - <<'PY'
+          import json
+          jobs = json.load(open('.github/data/supplemental-oracle-jobs.json'))
+          meta = json.load(open('.github/data/supplemental-oracle-metadata.json'))
+          assert isinstance(jobs, list)
+          assert isinstance(meta.get('jobs_fetched'), int)
+          assert meta.get('source') == 'oracle'
+          assert meta.get('schema') in ('supplemental-lane-v1', 'supplemental-lane-v2')  # v2 = AGG-LANE-SCHEMA-CONTRACT-1; AGG-ORACESUPP-VERIFYFAIL-1: the v2 migration updated the custom lane's verify but missed this one, so the producer (writing v2 since 09-04) failed its own verify before the R2 upload every run
+          assert meta.get('lane_name') == 'oracle'
+          contract = meta.get('publish_contract') or {}
+          assert contract.get('blocks_fast_publish') is False
+          assert contract.get('included_in_main_all_jobs') is False
+          assert contract.get('merge_mode') == 'separate_artifact'
+          assert contract.get('visibility') == 'snapshot_only'
+          print('jobs', len(jobs))
+          print('meta_jobs', meta['jobs_fetched'])
+          PY
+
+      - name: Display Oracle supplemental summary
+        if: always()
+        run: |
+          cat .github/data/supplemental-oracle-metadata.json | jq .
+
+
+      - name: "Dual-write to Supabase Storage (R2-elim)"
+        if: always()  # INF-R2ELIM-CASCADE-MISS-1: must run even when fetch script fails on R2 publish (bucket deleted) — local files exist before R2 crash
+        continue-on-error: true
+        run: |
+          BASE="https://xxmhgagpbxjflajoaahy.supabase.co/storage/v1/object/pipeline-data"
+          for f in supplemental-oracle-jobs.json supplemental-oracle-metadata.json; do
+            if [ -f ".github/data/$f" ]; then
+              curl -sf -X PUT -H "Authorization: Bearer $SUPABASE_SERVICE_ROLE_KEY" \
+                -H "apikey: $SUPABASE_SERVICE_ROLE_KEY" -H "Content-Type: application/json" \
+                --data-binary @".github/data/$f" "$BASE/$f" && echo "$f: OK" || echo "$f: FAIL"
+            fi
+          done
+        env:
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
