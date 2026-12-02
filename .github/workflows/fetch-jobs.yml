@@ -121,7 +121,8 @@ jobs:
       # AGG-RUNTIME-WALL-ALERT-GAP-1 lever L0: the 12 inline seed steps extracted to
       # seed-r2-artifacts.js (AGG-SEEDSTEP-EXTRACT-1 pattern) with a bounded parallel
       # pool. Only all_jobs is fatal; all other misses fall back softly. Log-line
-      # vocabulary is byte-compatible with the old steps.
+      # vocabulary is byte-compatible with the old steps (one exception: the WD totals
+      # floor refusal, AGG-WDTOTALS-SEED-FLOOR-1, withholds its OK line below the floor).
       run: node .github/scripts/seed-r2-artifacts.js
       env:
         GH_PAT: ${{ secrets.GH_PAT }}
