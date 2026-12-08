@@ -425,6 +425,22 @@ jobs:
           (async () => {
             const r2 = createR2Client({ prefix: 'data/' });
             const DATA_DIR = '.github/data';
+            // AGG-WD-SIDECAR-PRUNEGUARD-1: never prune unless THIS run's upload verified
+            // replacements into R2. 2026-12-06: a run whose fetch step fetched nothing
+            // ("0 ok, 0 failed" upload, nothing local) still pruned the canonical
+            // descriptions-workday chunk family (15 objects) — the "superseding" single
+            // never existed in R2. Two hard guards before any delete:
+            //   (1) this run's upload wrote >0 R2 objects and none failed (marker file
+            //       written by upload-to-storage.js);
+            //   (2) the replacement is verified present in R2 by head(): the single for
+            //       chunk deletes, chunk-1 for a single delete.
+            const markerFile = '/tmp/agg-upload-counts-' + process.env.GITHUB_RUN_ID + '-' + (process.env.GITHUB_RUN_ATTEMPT || '0') + '.json';
+            let counts = null;
+            try { counts = JSON.parse(fs.readFileSync(markerFile, 'utf8')); } catch (_) {}
+            if (!counts || counts.r2Ok === 0 || counts.r2Fail > 0) {
+              console.log('R2 sidecar prune SKIPPED (AGG-WD-SIDECAR-PRUNEGUARD-1): this run uploaded no verified R2 objects (counts=' + JSON.stringify(counts) + ') — never prune after a zero/failed upload');
+              return;
+            }
             const local = new Set(fs.readdirSync(DATA_DIR));
             const toDelete = [];
             // Deterministic sweep: canonical WD objects are descriptions-workday[-N].jsonl.
@@ -438,10 +454,22 @@ jobs:
             const hasWdChunks = [...local].some(f => /^descriptions-workday-\d+\.jsonl$/.test(f));
             if (hasWdChunks && !local.has('descriptions-workday.jsonl')) toDelete.push('descriptions-workday.jsonl');
             if (toDelete.length === 0) { console.log('R2 sidecar prune: nothing superseded'); return; }
-            console.log('R2 sidecar prune candidates:', toDelete.join(', '));
+            const deletesChunks = toDelete.some(n => /^descriptions-workday-\d+\.jsonl$/.test(n));
+            const deletesSingle = toDelete.includes('descriptions-workday.jsonl');
+            const [singleInR2, chunk1InR2] = await Promise.all([
+              deletesChunks ? r2.head('descriptions-workday.jsonl') : Promise.resolve(null),
+              deletesSingle ? r2.head('descriptions-workday-1.jsonl') : Promise.resolve(null),
+            ]);
+            const verified = toDelete.filter(n => /^descriptions-workday\.jsonl$/.test(n) ? !!chunk1InR2 : !!singleInR2);
+            const withheld = toDelete.length - verified.length;
+            if (withheld > 0) {
+              console.log('R2 sidecar prune WITHHELD ' + withheld + ' candidate(s) (AGG-WD-SIDECAR-PRUNEGUARD-1): replacement not verified in R2 (single=' + (singleInR2 ? 'present' : 'absent') + ', chunk-1=' + (chunk1InR2 ? 'present' : 'absent') + ')');
+            }
+            if (verified.length === 0) { console.log('R2 sidecar prune: nothing deleted'); return; }
+            console.log('R2 sidecar prune candidates:', verified.join(', '));
             try {
-              await r2.deleteObjects(toDelete);
-              console.log('R2 sidecar prune: deleted ' + toDelete.length + ' superseded object(s)');
+              await r2.deleteObjects(verified);
+              console.log('R2 sidecar prune: deleted ' + verified.length + ' superseded object(s)');
             } catch (e) { console.log('R2 sidecar prune failed (non-fatal): ' + e.message); }
           })();
           "
