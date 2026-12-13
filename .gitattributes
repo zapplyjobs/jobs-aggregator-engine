@@ -1,5 +1,5 @@
-*.js filter=crypt diff=crypt
-*.json filter=crypt diff=crypt
-*.jsonl filter=crypt diff=crypt
+*.js filter=crypt diff=crypt merge=crypt
+*.json filter=crypt diff=crypt merge=crypt
+*.jsonl filter=crypt diff=crypt merge=crypt
 /package.json !filter !diff
 /package-lock.json !filter !diff

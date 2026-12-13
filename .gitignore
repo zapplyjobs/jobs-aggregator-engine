@@ -55,3 +55,4 @@ Thumbs.db
 .github/data/*
 !.github/data/.gitkeep
 __pycache__/
+*.pyc

@@ -36,7 +36,7 @@ jobs:
       WD_FETCH_PROXY: https://wd-fetch-proxy.wild-queen-069e.workers.dev
       DATA_PROXY_TOKEN: ${{ secrets.DATA_PROXY_TOKEN }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: main
           fetch-depth: 1
@@ -44,10 +44,7 @@ jobs:
           token: ${{ secrets.GH_PAT }}
 
       - name: Install transcrypt
-        run: |
-          curl -sSL https://raw.githubusercontent.com/elasticdog/transcrypt/5effa13/transcrypt -o /tmp/transcrypt
-          chmod +x /tmp/transcrypt
-          sudo mv /tmp/transcrypt /usr/local/bin/transcrypt
+        uses: zapplyjobs/.github/actions/setup-transcrypt@afcb5f41ec28fe10cefcf421fc455d0d89588b1f
 
       - name: Unlock encrypted files
         run: |
@@ -66,7 +63,7 @@ jobs:
           git submodule sync --recursive
           git submodule update --init --recursive
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: '22'
 

@@ -17,10 +17,11 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Checkout (submodules incl. aggregator company-list + the vendored warden kit)
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           fetch-depth: 1
           submodules: recursive
+          token: ${{ secrets.GH_PAT }}
 
       - name: Install transcrypt (vendored action, INF-TRANSCRYPT-ACTION-1)
         uses: zapplyjobs/.github/actions/setup-transcrypt@afcb5f41ec28fe10cefcf421fc455d0d89588b1f
