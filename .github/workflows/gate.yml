@@ -12,7 +12,7 @@ permissions:
 jobs:
   gate:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -81,3 +81,40 @@ jobs:
 
       - name: Run script tests
         run: bash .github/scripts/test.sh
+
+      - name: Test aggregator submodule (full suite + tag-engine + parity)
+        working-directory: .github/scripts/aggregator
+        run: |
+          npm ci
+          npm audit --omit=dev --audit-level=high
+          npm test
+          node lib/__tests__/tag-engine.test.js
+          node -e '
+            const fs = require("fs");
+            for (const [src, dst] of [
+              ["lib/processors/tag-engine.js", ".github/scripts/aggregator/lib/processors/tag-engine.js"],
+              ["lib/fetchers/company-list.json", ".github/scripts/aggregator/lib/fetchers/company-list.json"],
+            ]) {
+              if (!fs.existsSync(src) || !fs.existsSync(dst)) throw new Error("Missing parity file: " + src);
+              if (!fs.readFileSync(src).equals(fs.readFileSync(dst))) throw new Error("Parity drift: " + src);
+            }
+            console.log("PASS: aggregator source/deployment parity verified");
+          '
+
+      - name: Test consumer and shared submodules
+        run: |
+          set -e
+          (
+            cd .github/scripts/consumer
+            find . -name '*.js' -not -path './node_modules/*' -print0 | xargs -0 -n1 node --check
+            node lib/__tests__/visa-eligibility.test.js
+            grep -q 'images/covers/cover.png' lib/readme-generator.js
+          )
+          (
+            cd .github/scripts/shared
+            find . -name '*.js' -not -path './node_modules/*' -print0 | xargs -0 -n1 node --check
+            for f in tools/r2-loader.js tools/supply-health-check.js; do
+              test -f "$f"
+            done
+          )
+          echo "PASS: consumer and shared submodule checks passed"

@@ -27,7 +27,7 @@ jobs:
       - name: Verify + publish aspect-status (R2-primary via --publish boto3; Storage mirrored below, mirrors refresh-tag-aspect.yml)
         run: python3 .github/scripts/verify-agg-aspect-ci.py --publish > /tmp/agg-aspect-status.json
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GH_PAT }}
           DATA_PROXY_TOKEN: ${{ secrets.DATA_PROXY_TOKEN }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
