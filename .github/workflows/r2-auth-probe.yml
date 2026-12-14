@@ -1,0 +1,100 @@
+name: R2 Auth Probe
+
+# INF-R2ALERT-OUTOFBAND-FROM-ENR-1 — proves this repo's stored R2 S3 credential still works.
+# One signed HEAD request every 15 minutes, independent of pipeline-alert.yml, whose own R2
+# step is what died silently during the 2026-12-13 401 outage (21:14Z to 23:40Z).
+# Alerts #pipeline-alert on the 2nd consecutive failure, then once an hour, and once on
+# recovery. Reads only; writes nothing to R2.
+
+on:
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+  workflow_dispatch:
+    inputs:
+      selftest:
+        description: "none = real probe; fail = probe with a wrong key; timeout = planted 3-minute timeout"
+        required: false
+        default: "none"
+        type: choice
+        options:
+          - none
+          - fail
+          - timeout
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: r2-auth-probe
+  cancel-in-progress: false
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.selftest == 'timeout' && 3 || 5 }}
+    steps:
+      - name: Probe (signed HEAD request)
+        id: probe
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
+          SELFTEST: ${{ inputs.selftest || 'none' }}
+          PROBE_KEY: data/all_jobs.json
+        run: |
+          set -uo pipefail
+          if [ "$SELFTEST" = "fail" ]; then AWS_SECRET_ACCESS_KEY="planted-wrong-key"; fi
+          if [ "$SELFTEST" = "timeout" ]; then sleep 600; fi
+          CODE=$(curl -s -o /dev/null -I -w '%{http_code}' --max-time 20 \
+            --aws-sigv4 'aws:amz:auto:s3' --user "$AWS_ACCESS_KEY_ID:$AWS_SECRET_ACCESS_KEY" \
+            "$R2_ENDPOINT/$R2_BUCKET_NAME/$PROBE_KEY") || CODE=000
+          echo "http=$CODE" >> "$GITHUB_OUTPUT"
+          case "$CODE" in
+            200) echo "R2 probe: HTTP 200 for $PROBE_KEY (stored key works)"; exit 0 ;;
+            404) echo "R2 probe: HTTP 404 for $PROBE_KEY (cannot know: object missing)"; exit 0 ;;
+            *) echo "::error::R2 probe HTTP $CODE for $PROBE_KEY (401 or 403 means the stored key is dead)"; exit 1 ;;
+          esac
+
+      - name: Notify #pipeline-alert (2nd consecutive failure, hourly after, recovery)
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.run_id }}
+          DISCORD_TEAM_TOKEN: ${{ secrets.DISCORD_TEAM_TOKEN }}
+          DISCORD_PIPELINE_ALERT_CHANNEL_ID: ${{ secrets.DISCORD_PIPELINE_ALERT_CHANNEL_ID }}
+          JOB_STATUS: ${{ job.status }}
+          HTTP_CODE: ${{ steps.probe.outputs.http }}
+          SELFTEST: ${{ inputs.selftest || 'none' }}
+        run: |
+          set -uo pipefail
+          NOW=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
+          PREV=$(gh run list --workflow r2-auth-probe.yml --event schedule --branch main --limit 100 \
+            --json conclusion --jq '[.[] | .conclusion] | join(",")' 2>/dev/null) || PREV="unreadable"
+          LEAD=0; KNOWN=1
+          if [ -z "$PREV" ] || [ "$PREV" = "unreadable" ]; then KNOWN=0; LEAD=1; else
+            IFS=',' read -r -a arr <<< "$PREV"
+            for c in "${arr[@]}"; do
+              case "$c" in failure|cancelled|timed_out) LEAD=$((LEAD+1)) ;; *) break ;; esac
+            done
+          fi
+          PREFIX=""; if [ "$SELFTEST" != "none" ]; then PREFIX="[SELFTEST] "; fi
+          URL="${{ github.server_url }}/${{ github.repository }}/actions/runs/${RUN_ID}"
+          if [ "$JOB_STATUS" = "success" ]; then
+            if [ "$SELFTEST" = "none" ] && [ "$KNOWN" = "1" ] && [ "$LEAD" -gt 0 ]; then
+              MSG="[r2-auth-probe] R2 key OK again in ${{ github.repository }} at ${NOW} after ${LEAD} failed checks. ${URL}"
+            else
+              exit 0
+            fi
+          elif [ "$SELFTEST" != "none" ] || [ "$LEAD" -eq 1 ] || { [ "$LEAD" -ge 3 ] && [ $((LEAD % 4)) -eq 3 ]; } || [ "$LEAD" -ge 100 ]; then
+            MSG="${PREFIX}[r2-auth-probe] R2 key FAILED in ${{ github.repository }} (HTTP ${HTTP_CODE:-none}, $((LEAD + 1)) in a row, run ${JOB_STATUS}) at ${NOW} — runs in this repo cannot read or write R2 until the stored R2 secrets are fixed. ${URL}"
+          else
+            exit 0
+          fi
+          BODY=$(jq -n --arg t "$MSG" '{content: $t}')
+          HTTP=$(curl -s -o "$RUNNER_TEMP/discord_resp.json" -w '%{http_code}' -X POST "https://discord.com/api/v10/channels/${DISCORD_PIPELINE_ALERT_CHANNEL_ID}/messages" \
+            -H "Authorization: Bot ${DISCORD_TEAM_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -d "$BODY")
+          echo "discord http=${HTTP} message_id=$(jq -r '.id // .message // "no-id"' "$RUNNER_TEMP/discord_resp.json" 2>/dev/null)"
