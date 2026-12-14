@@ -206,7 +206,7 @@ jobs:
           R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
 
       - name: "Dual-write to Supabase Storage (R2-elim)"
-        if: always()
+        if: success()
         continue-on-error: true
         run: |
           BASE="https://xxmhgagpbxjflajoaahy.supabase.co/storage/v1/object/pipeline-data"
