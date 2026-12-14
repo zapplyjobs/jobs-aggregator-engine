@@ -71,7 +71,7 @@ jobs:
           set -uo pipefail
           NOW=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
           PREV=$(gh run list --workflow r2-auth-probe.yml --event schedule --branch main --limit 100 \
-            --json conclusion --jq '[.[] | .conclusion] | join(",")' 2>/dev/null) || PREV="unreadable"
+            --json conclusion --jq '[.[] | .conclusion | select(. != null)] | join(",")' 2>/dev/null) || PREV="unreadable"
           LEAD=0; KNOWN=1
           if [ -z "$PREV" ] || [ "$PREV" = "unreadable" ]; then KNOWN=0; LEAD=1; else
             IFS=',' read -r -a arr <<< "$PREV"
@@ -88,7 +88,7 @@ jobs:
               exit 0
             fi
           elif [ "$SELFTEST" != "none" ] || [ "$LEAD" -eq 1 ] || { [ "$LEAD" -ge 3 ] && [ $((LEAD % 4)) -eq 3 ]; } || [ "$LEAD" -ge 100 ]; then
-            MSG="${PREFIX}[r2-auth-probe] R2 key FAILED in ${{ github.repository }} (HTTP ${HTTP_CODE:-none}, $((LEAD + 1)) in a row, run ${JOB_STATUS}) at ${NOW} — runs in this repo cannot read or write R2 until the stored R2 secrets are fixed. ${URL}"
+            MSG="${PREFIX}[r2-auth-probe] R2 key FAILED in ${{ github.repository }} (HTTP ${HTTP_CODE:-none}, $([ "$KNOWN" = "1" ] && echo "$((LEAD + 1)) in a row" || echo "earlier results unreadable"), run ${JOB_STATUS}) at ${NOW} — runs in this repo cannot read or write R2 until the stored R2 secrets are fixed. ${URL}"
           else
             exit 0
           fi
