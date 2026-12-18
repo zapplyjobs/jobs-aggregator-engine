@@ -155,6 +155,7 @@ jobs:
           node << 'EOF'
           const { createR2Client } = require('./.github/scripts/aggregator/lib/storage/r2-client');
           const fs = require('fs');
+          const { countJsonlLines } = require('./.github/scripts/lib/jsonl-lines');
           const r2 = createR2Client({ prefix: 'data/' });
           // Adversary round-3 C2: run-scoped /tmp filenames — never read another
           // attempt's leftover gate state on reused runners.
@@ -216,7 +217,11 @@ jobs:
                 }
               }
             }
-            const wdSeedLines = fs.readFileSync('.github/data/descriptions-workday.jsonl', 'utf8').trim().split('\n').filter(Boolean).length;
+            // AGG-STRING-CAP-READS: never the whole store as one string. The Workday store
+            // crossed the V8 cap (0x1fffffe8 characters) on 2026-12-17 and the old
+            // whole-file count aborted every run for 25 hours
+            // (AGG-DESCBACKILL-STRINGCAP-FROM-ENR-1).
+            const wdSeedLines = await countJsonlLines('.github/data/descriptions-workday.jsonl');
             console.log('descriptions-workday: ' + wdSeedLines + ' lines (seed_mode=' + seedMode + ')');
             fs.writeFileSync(GATE, JSON.stringify({ seed_wd_entries_raw: wdSeedLines, seed_mode: seedMode, seed_ts: new Date().toISOString(), run_id: process.env.GITHUB_RUN_ID, attempt: process.env.GITHUB_RUN_ATTEMPT }));
             // SR sidecar: same strict semantics — its compacted rewrite (fetchSRDescriptions
@@ -283,6 +288,7 @@ jobs:
               fs.writeFileSync(WD_GATE, JSON.stringify({ skipped: 'no_queue', run_id: process.env.GITHUB_RUN_ID, attempt: process.env.GITHUB_RUN_ATTEMPT, ts: new Date().toISOString() }));
               return;
             }
+            // STRING-CAP-OK(2026-12-18): wd-desc-queue.jsonl is 2.0 MB on R2, one short line per pending pool id.
             const queueLines = fs.readFileSync(queuePath, 'utf8').trim().split('\n').filter(Boolean);
             const wdJobs = queueLines.map(line => {
               const q = JSON.parse(line);
