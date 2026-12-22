@@ -1,0 +1,84 @@
+# Tesla supplemental lane (AGG-BLOCKED-SOURCES-HOW-OTHERS-1).
+#
+# Trigger (AGG-WORKFLOW-DISPATCH-AUDIT-1): a two-hourly GitHub Actions schedule (option 1,
+# self-sufficient) and workflow_dispatch (manual runs).
+name: Supplemental Ingest Tesla
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 */2 * * *'
+
+concurrency:
+  group: fetch-tesla-supplemental
+  cancel-in-progress: false
+
+jobs:
+  fetch-tesla-supplemental:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+
+    env:
+      NODE_OPTIONS: --max-old-space-size=4096
+      CHROME_PATH: /usr/bin/google-chrome
+      CHROME_EXTRA_ARGS: --no-sandbox --disable-dev-shm-usage
+      TESLA_BUDGET_MS: '2700000'
+      TESLA_MAX_READS: '300'
+      TESLA_MIN_INTERVAL_MS: '10000'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ github.ref_name }}
+          fetch-depth: 1
+          submodules: recursive
+          token: ${{ secrets.GH_PAT }}
+
+      - name: Install transcrypt
+        uses: zapplyjobs/.github/actions/setup-transcrypt@afcb5f41ec28fe10cefcf421fc455d0d89588b1f
+
+      # MANDATORY: both repos encrypt *.js/*.json at rest (gitattributes crypt filter) — an unlocked
+      # runner checkout serves ciphertext and node dies at line 1. The Tesla fetcher lives in the
+      # aggregator submodule; unlock root and every submodule.
+      - name: Unlock encrypted files
+        run: |
+          echo "Y" | transcrypt --cipher aes-256-cbc --password "$TRANSCRYPT_PASSWORD" --force
+          git checkout -- .
+          git submodule foreach --recursive '
+            echo "Y" | transcrypt --cipher aes-256-cbc --password "'"$TRANSCRYPT_PASSWORD"'" --force 2>/dev/null || true
+            rm -f "$(git rev-parse --git-dir)/index" 2>/dev/null || true
+            git checkout HEAD -- . 2>/dev/null || true
+          ' || true
+        env:
+          TRANSCRYPT_PASSWORD: ${{ secrets.TRANSCRYPT_PASSWORD }}
+
+      - name: Fix submodule index
+        run: |
+          git submodule sync --recursive
+          git submodule update --init --force --recursive
+
+      - name: Setup Node.js
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Create data directory
+        run: mkdir -p .github/data
+
+      # Seeds the prior cursor and artifact from R2, reads, then writes and uploads the lane artifact,
+      # the metadata and the cursor. A run whose catalogue was not read exits 1; its artifact still
+      # carries the prior rows.
+      - name: Fetch Tesla jobs
+        env:
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
+        run: node .github/scripts/fetch-tesla.js
