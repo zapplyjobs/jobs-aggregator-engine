@@ -10,9 +10,9 @@ on:
     - cron: '0 */2 * * *'
   # Branch-proof vehicle (AGG-WORKFLOW-DISPATCH-AUDIT-1): a workflow cannot be dispatched by name until it
   # is on the default branch, so a push of this file on the lane's branch runs it once at that ref. This
-  # trigger is removed before the lane lands.
+  # trigger is removed before the lane lands. Second run: after the fetcher read a listing's site through its location ids.
   push:
-    branches: ['agg/tesla-lane-1']
+    branches: ['agg/tesla-lane-2']
     paths: ['.github/workflows/fetch-tesla.yml']
 
 concurrency:
