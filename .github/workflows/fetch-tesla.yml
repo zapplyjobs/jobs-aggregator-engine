@@ -8,6 +8,12 @@ on:
   workflow_dispatch:
   schedule:
     - cron: '0 */2 * * *'
+  # Branch-proof vehicle (AGG-WORKFLOW-DISPATCH-AUDIT-1): a workflow cannot be dispatched by name until it
+  # is on the default branch, so a push of this file on the lane's branch runs it once at that ref. This
+  # trigger is removed before the lane lands.
+  push:
+    branches: ['agg/tesla-lane-1']
+    paths: ['.github/workflows/fetch-tesla.yml']
 
 concurrency:
   group: fetch-tesla-supplemental
@@ -25,7 +31,7 @@ jobs:
       CHROME_PATH: /usr/bin/google-chrome
       CHROME_EXTRA_ARGS: --no-sandbox --disable-dev-shm-usage
       TESLA_BUDGET_MS: '2700000'
-      TESLA_MAX_READS: '300'
+      TESLA_MAX_READS: '30'
       TESLA_MIN_INTERVAL_MS: '10000'
 
     steps:
@@ -33,7 +39,6 @@ jobs:
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ github.ref_name }}
-          fetch-depth: 1
           submodules: recursive
           token: ${{ secrets.GH_PAT }}
 
