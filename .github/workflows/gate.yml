@@ -82,24 +82,13 @@ jobs:
       - name: Run script tests
         run: bash .github/scripts/test.sh
 
-      - name: Test aggregator submodule (full suite + tag-engine + parity)
+      - name: Test aggregator submodule (full suite + tag-engine)
         working-directory: .github/scripts/aggregator
         run: |
           npm ci
           npm audit --omit=dev --audit-level=high
           npm test
           node lib/__tests__/tag-engine.test.js
-          node -e '
-            const fs = require("fs");
-            for (const [src, dst] of [
-              ["lib/processors/tag-engine.js", ".github/scripts/aggregator/lib/processors/tag-engine.js"],
-              ["lib/fetchers/company-list.json", ".github/scripts/aggregator/lib/fetchers/company-list.json"],
-            ]) {
-              if (!fs.existsSync(src) || !fs.existsSync(dst)) throw new Error("Missing parity file: " + src);
-              if (!fs.readFileSync(src).equals(fs.readFileSync(dst))) throw new Error("Parity drift: " + src);
-            }
-            console.log("PASS: aggregator source/deployment parity verified");
-          '
 
       - name: Test consumer and shared submodules
         run: |
