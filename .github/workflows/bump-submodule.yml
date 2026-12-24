@@ -172,17 +172,17 @@ jobs:
           # commit), wait for gate to pass, then fast-forward main (check now
           # satisfied) and delete the temp branch. Only used when direct update fails.
           gated_update() {
-            local repo="$1" new_commit="$2"
+            local repo="$1" new_commit="$2" parent="${3:-}"
             local branch="inf/bump-${SUBMODULE_NAME}-${GITHUB_RUN_ID}"
             local bref="refs/heads/$branch"
             local diag="/tmp/gated-diag-$SUBMODULE_NAME-$GITHUB_RUN_ID.log"
             local create_err
             if ! create_err=$(printf '{"ref":"%s","sha":"%s"}' "$bref" "$new_commit" \
                 | gh api "repos/$repo/git/refs" --method POST --input - 2>&1); then
-              echo "    gated: temp-branch create failed for $repo: $(echo "$create_err" | head -3)"
+              echo "    gated: temp-branch create failed for $repo: $(echo "$create_err" | head -3)" >&2
               return 1
             fi
-            echo "    gated: pushed $branch -> waiting for required checks (gate + repo-guard)"
+            echo "    gated: pushed $branch -> waiting for required checks (gate + repo-guard)" >&2
             local conclusion="" guard_conc="" waited=0
             while [ "$waited" -lt 900 ]; do
               conclusion=$(gh api "repos/$repo/actions/workflows/gate.yml/runs?branch=$branch&per_page=1" \
@@ -193,29 +193,60 @@ jobs:
               sleep 20; waited=$((waited + 20))
             done
             if [ -z "$conclusion" ] || [ -z "$guard_conc" ]; then
-              echo "    gated: check poll never returned gate+guard conclusions for $repo after ${waited}s (gate='${conclusion:-none}' guard='${guard_conc:-none}'); last poll errors: $(tail -3 "$diag" 2>/dev/null | tr '\n' ' ' | head -c 400)"
+              echo "    gated: check poll never returned gate+guard conclusions for $repo after ${waited}s (gate='${conclusion:-none}' guard='${guard_conc:-none}'); last poll errors: $(tail -3 "$diag" 2>/dev/null | tr '\n' ' ' | head -c 400)" >&2
             fi
             if [ "$conclusion" != "success" ]; then
-              echo "    gated: gate conclusion='${conclusion:-timeout}' (expected success); abandoning $repo"
+              echo "    gated: gate conclusion='${conclusion:-timeout}' (expected success); abandoning $repo" >&2
               gh api "repos/$repo/git/refs/heads/$branch" --method DELETE --silent 2>/dev/null || true
               return 1
             fi
             if [ "$guard_conc" != "success" ]; then
-              echo "    gated: guard conclusion='${guard_conc:-missing}' (expected success); abandoning $repo"
+              echo "    gated: guard conclusion='${guard_conc:-missing}' (expected success); abandoning $repo" >&2
               gh api "repos/$repo/git/refs/heads/$branch" --method DELETE --silent 2>/dev/null || true
               return 1
             fi
-            echo "    gated: gate + repo-guard green on $branch"
-            local update patch_err
+            echo "    gated: gate + repo-guard green on $branch" >&2
+            local update live
+            # The update is judged by gh's exit status and by main read back. gh api prints
+            # an error body on stdout and exits 1, so printed text is not success: a rejected
+            # fast-forward printed PASS on 2026-12-24 and a pin sat behind for four hours.
             update=$(printf '{"sha":"%s","force":false}' "$new_commit" \
-                     | gh api "repos/$repo/git/refs/heads/main" --method PATCH --input - --jq '.object.sha' 2>/tmp/ff-diag-$SUBMODULE_NAME-$GITHUB_RUN_ID.log) || true
+                     | gh api "repos/$repo/git/refs/heads/main" --method PATCH --input - --jq '.object.sha' \
+                       2>/tmp/ff-diag-$SUBMODULE_NAME-$GITHUB_RUN_ID.log) || update=""
+            live=""
             if [ -n "$update" ]; then
-              echo "    gated: main -> ${update:0:12}"
-              gh api "repos/$repo/git/refs/heads/$branch" --method DELETE --silent 2>/dev/null || true
-              echo "$update"; return 0
+              live=$(gh api "repos/$repo/git/ref/heads/main" --jq '.object.sha' 2>/dev/null) || live=""
             fi
-            echo "    gated: main fast-forward still rejected for $repo: $(head -3 /tmp/ff-diag-$SUBMODULE_NAME-$GITHUB_RUN_ID.log 2>/dev/null | tr '\n' ' ' | head -c 400)"
             gh api "repos/$repo/git/refs/heads/$branch" --method DELETE --silent 2>/dev/null || true
+            if [ -n "$update" ] && [ "$live" = "$new_commit" ]; then
+              echo "    gated: main -> ${new_commit:0:7} (read back)" >&2
+              echo "$new_commit"; return 0
+            fi
+            echo "    gated: main did not take ${new_commit:0:7} for $repo: $(head -3 /tmp/ff-diag-$SUBMODULE_NAME-$GITHUB_RUN_ID.log 2>/dev/null | tr '\n' ' ' | head -c 300)" >&2
+            # A main that moved under the bump (another landing between the commit build and
+            # the fast-forward) is rebuilt on once: the same pin on the new main's tree, then
+            # the gated route again. One rebuild only; a second move fails the step.
+            local now tree2 new_tree2 new_commit2
+            now=$(gh api "repos/$repo/git/ref/heads/main" --jq '.object.sha' 2>/dev/null) || now=""
+            if [ -n "$parent" ] && [ -n "$now" ] && [ "$now" != "$parent" ] && [ -z "${GATED_REBUILT:-}" ]; then
+              tree2=$(gh api "repos/$repo/git/commits/$now" --jq '.tree.sha' 2>/dev/null) || tree2=""
+              new_tree2=""
+              if [ -n "$tree2" ]; then
+                new_tree2=$(printf '{"base_tree":"%s","tree":[{"path":"%s","mode":"160000","type":"commit","sha":"%s"}]}' "$tree2" "$SUBMODULE_PATH" "$TARGET_SHA" \
+                  | gh api "repos/$repo/git/trees" --method POST --input - --jq '.sha' 2>/dev/null) || new_tree2=""
+              fi
+              new_commit2=""
+              if [ -n "$new_tree2" ]; then
+                new_commit2=$(printf '{"message":"chore: bump %s to %s","tree":"%s","parents":["%s"]}' "$SUBMODULE_NAME" "$SHORT_SHA" "$new_tree2" "$now" \
+                  | gh api "repos/$repo/git/commits" --method POST --input - --jq '.sha' 2>/dev/null) || new_commit2=""
+              fi
+              if [ -n "$new_commit2" ]; then
+                echo "    gated: main moved under the bump (${parent:0:7} -> ${now:0:7}); the bump is rebuilt as ${new_commit2:0:7} on the new main" >&2
+                GATED_REBUILT=1 gated_update "$repo" "$new_commit2" "$now"
+                return $?
+              fi
+              echo "    gated: could not rebuild the bump on the new main" >&2
+            fi
             return 1
           }
 
@@ -268,7 +299,7 @@ jobs:
             # 2) gated fallback for branch-protected main
             if [ "$SUCCESS" = false ]; then
               echo "  $REPO_NAME: direct update rejected (branch-protected). Trying gated route..."
-              if GATED_SHA=$(gated_update "$REPO" "$NEW_COMMIT"); then
+              if GATED_SHA=$(gated_update "$REPO" "$NEW_COMMIT" "$HEAD"); then
                 echo "  PASS (gated): $REPO_NAME -> ${GATED_SHA:0:12}"
                 RESULTS="${RESULTS}PASS: ${REPO_NAME} (gated)\n"
                 PASS=$((PASS + 1))
@@ -305,8 +336,16 @@ jobs:
             local repo="$1"
             local workflow_id="$2"
             local label="$3"
-            local state
-            state=$(gh api "repos/zapplyjobs/$repo/actions/workflows/$workflow_id" --jq '.state' 2>/dev/null || echo "FETCH_ERROR")
+            local state tries=0
+            # GitHub applies an enable a little after the call: read up to six times,
+            # ten seconds apart, and fail only on a state that holds.
+            state=""
+            while [ "$tries" -lt 6 ]; do
+              state=$(gh api "repos/zapplyjobs/$repo/actions/workflows/$workflow_id" --jq '.state' 2>/dev/null || echo "FETCH_ERROR")
+              [ "$state" = "active" ] && break
+              tries=$((tries + 1))
+              [ "$tries" -lt 6 ] && sleep 10
+            done
             if [ "$state" = "active" ]; then
               echo "Verified active: $label"
               echo "- $label: active" >> "$GITHUB_STEP_SUMMARY"
@@ -343,7 +382,23 @@ jobs:
 
           for REPO in "${REPOS[@]}"; do
             REPO_NAME="${REPO#zapplyjobs/}"
-            ACTUAL=$(gh api "repos/$REPO/contents/$SUBMODULE_PATH" --jq '.sha' 2>/dev/null || echo "FETCH_ERROR")
+            # Read the pin from main's own commit tree, not from the contents cache, and
+            # read up to six times, ten seconds apart: fail only on a state that holds.
+            ACTUAL="FETCH_ERROR"
+            for TRY in 1 2 3 4 5 6; do
+              MH=$(gh api "repos/$REPO/git/ref/heads/main" --jq '.object.sha' 2>/dev/null) || MH=""
+              MT=""
+              if [ -n "$MH" ]; then
+                MT=$(gh api "repos/$REPO/git/commits/$MH" --jq '.tree.sha' 2>/dev/null) || MT=""
+              fi
+              ACTUAL="FETCH_ERROR"
+              if [ -n "$MT" ]; then
+                ACTUAL=$(gh api "repos/$REPO/git/trees/$MT?recursive=1" --jq ".tree[] | select(.path == \"$SUBMODULE_PATH\" and .mode == \"160000\") | .sha" 2>/dev/null | head -1) || ACTUAL="FETCH_ERROR"
+                [ -z "$ACTUAL" ] && ACTUAL="FETCH_ERROR"
+              fi
+              [ "$ACTUAL" = "$TARGET_SHA" ] && break
+              [ "$TRY" -lt 6 ] && sleep 10
+            done
 
             if [ "$ACTUAL" = "$TARGET_SHA" ]; then
               echo "  $REPO_NAME: ${ACTUAL:0:12} OK" | tee -a "$GITHUB_STEP_SUMMARY"
@@ -367,6 +422,22 @@ jobs:
             exit 1
           fi
           echo "**P-2 PASS** -- ${#REPOS[@]} repos aligned for $SUBMODULE_NAME at ${TARGET_SHA:0:12}" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Notify on failure
+        if: failure()
+        env:
+          DISCORD_TOKEN: ${{ secrets.DISCORD_TEAM_TOKEN }}
+          CHANNEL_ID: ${{ secrets.DISCORD_PIPELINE_ALERT_CHANNEL_ID }}
+        run: |
+          # A red bump reached nobody on 2026-12-24: a pin sat behind for four hours.
+          RUN_URL="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          MSG="Submodule bump failed: ${SUBMODULE_NAME} -> ${TARGET_SHA:0:7}. The pin is not bumped. Diagnose the failed step, then re-run the bump or use land pin.\nRun: ${RUN_URL}\nTime: ${TS}"
+          PAYLOAD=$(printf '{"content":"%s"}' "$MSG")
+          curl -sf -X POST "https://discord.com/api/v10/channels/${CHANNEL_ID}/messages" \
+            -H "Authorization: Bot ${DISCORD_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -d "$PAYLOAD" || echo "Discord alert failed (non-blocking)"
 
       - name: Final report
         if: always()
