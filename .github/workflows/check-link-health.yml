@@ -3,17 +3,21 @@ name: Check Link Health
 on:
   workflow_dispatch:
   schedule:
-    - cron: '17 */6 * * *'
+    - cron: '17 * * * *'  # AGG-LINKTRUTH-FULLCOVERAGE-1: hourly since 2026-12-25 (was 17 */6 * * *): the Workday sweep reads about 900 rows a run
 
 permissions:
   contents: read
   actions: write
 
+concurrency:
+  group: check-link-health
+  cancel-in-progress: false
+
 
 jobs:
   link-health:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20  # AGG-LINKTRUTH-FULLCOVERAGE-1: 20 since 2026-12-25 (was 15): the sweep reads for 8 minutes at most, beside the page reads and the builders
     steps:
       - name: Checkout repository
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -65,15 +69,21 @@ jobs:
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
           R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
+          WD_FETCH_PROXY: https://wd-fetch-proxy.wild-queen-069e.workers.dev  # AGG-LINKTRUTH-FULLCOVERAGE-1: Workday reads ride the proxy, as in fetch-jobs.yml
+          DATA_PROXY_TOKEN: ${{ secrets.DATA_PROXY_TOKEN }}
         run: |
-          # AGG-DEADNESS-1: check-link-health.js exits 1 when dead jobs are found (dead-alert signal).
-          # The Simplify age-bypass now reliably detects the persistently-410 BAE class, so dead>0 is
-          # the common case. Decouple that exit from the derived-artifact builders below so tombstone /
-          # verification / confidence artifacts still refresh on dead-detecting runs, then re-emit the
-          # original exit code to preserve the dead-alert (red workflow) signal. The primary dead list
-          # (stale-job-candidates.json) is written before the exit; uploaded via the validated flag below (AGG-LINT-FIX: upload-on-validation-passed) so dead-detect evidence still publishes but invalid/failed-build artifacts do NOT reach R2.
+          # check-link-health.js prints the run's artifact on stdout and exits non-zero only when it
+          # crashes; a dead count is in the artifact (summary.<group>.dead), not in the exit code.
+          # Decouple that exit from the derived-artifact builders below so tombstone / verification /
+          # confidence artifacts still refresh, then re-emit the original exit code. The primary dead list
+          # (stale-job-candidates.json) is written before the exit; uploaded via the validated flag below
+          # (AGG-LINT-FIX: upload-on-validation-passed) so dead-detect evidence still publishes but
+          # invalid/failed-build artifacts do NOT reach R2.
+          # AGG-LINKTRUTH-FULLCOVERAGE-1: --workday-sweep reads Workday's own closed state for about 900
+          # rows a run (8 minutes at most; lib/workday-closed-state.js); their dead rows ride the same
+          # dead list, which the next main fetch run drops from the pool.
           set +e
-          node .github/scripts/check-link-health.js --per-group 8 --write-dead stale-job-candidates.json --history-in stale-job-history.prev.json --write-history stale-job-history.json > agg-link-health.json
+          node .github/scripts/check-link-health.js --per-group 8 --workday-sweep 900 --write-dead stale-job-candidates.json --history-in stale-job-history.prev.json --write-history stale-job-history.json > agg-link-health.json
           CHECK_EXIT=$?
           set -e
           node .github/scripts/build-stale-tombstones.js --history-in stale-job-history.json --output stale-job-tombstones.json

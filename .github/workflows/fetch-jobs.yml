@@ -220,8 +220,10 @@ jobs:
             if (!ok) { console.log('  ' + file + ': not available'); continue; }
             const data = JSON.parse(fs.readFileSync(local, 'utf8'));
             const items = data.tombstones || data.dead || [];
+            // AGG-LINKTRUTH-FULLCOVERAGE-1: the tombstone history keeps 7 days of dead reads; the metadata carries the last day's.
             for (const item of items) {
               if (!item.url) continue;
+              if (data.tombstones && item.last_dead_seen_at && Date.parse(item.last_dead_seen_at) < Date.now() - 86400000) continue;
               linkHealth.push({
                 repo: item.source || item.group || 'unknown',
                 url: item.url,
