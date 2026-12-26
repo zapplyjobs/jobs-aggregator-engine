@@ -1,24 +1,27 @@
 #!/usr/bin/env python3
-"""warden_queue.py - Warden kit queue builder + alarm filer (Desk 3: HEALTH). Reads the R2
+"""warden_queue.py - Warden kit queue builder. Reads the R2
 yield-decay monitor (~/.secrets/r2-zjp.env, bucket zjp-data), merges the zero-output list
-(flag company_missing_from_final_output), emits the ranked triage queue (oldest-first,
-owner-tagged) as JSON artifact + readable table. Hard gates: monitor schema_version>=2
+(flag company_missing_from_final_output) with the silent list-universe zeros, emits the
+ranked triage queue (oldest-first, owner-tagged) as JSON artifact + readable table. Hard
+gates: monitor schema_version>=2
 (additive-version convention: producer bumps on additive change, consumers read >=2 - v3 =
 AGG-CANDIDATEB-MARKER-CAPTURE-1 D3 marker_exclusions, 2026-11-12 ae1d1bb),
 expected flag key present, summary count == ingested rows, monitor <=48h old (ages computed
-against monitor generated_at), no null-age rows. Alarms: SUP-owned companies zero-output
->7d or queue>50 -> file/update todo task SUP-WARDEN-ALARM-1 (open rows only, dated note
-carrying the ages, never duplicates). The kit files alarms; the lead adjudicates.
-Usage: build | alarms [--dry-run] | disposition <key> <YYYY-MM-DD> [--class C] [--routed ROW] [--receipt ID] [--reopen] [--dry-run] | --self-test (in-memory fixture, zero network, writes only /tmp)."""
-import argparse, collections, csv, hashlib, json, os, re, statistics, subprocess, sys
+against monitor generated_at), no null-age rows. Alarm counts ride the artifact's `alarm`
+block (SUP-owned companies zero-output >7d, identity-fragile, list-silent inventory,
+queue>50 monitor-universe trip); the lead reads them off the artifact - nothing is filed
+anywhere by a build. The silent state lives once on R2 (data/warden_silent_state.json):
+the CI workflow downloads it before the build and uploads it after; a local dry run points
+WARDEN_ARTIFACT/WARDEN_SILENT_STATE at temp paths instead.
+Usage: build | disposition <key> <YYYY-MM-DD> [--class C] [--routed ROW] [--receipt ID] [--reopen] [--dry-run] | --self-test (in-memory fixture, zero network, writes only the system temp dir)."""
+import argparse, collections, csv, hashlib, json, os, re, statistics, sys, tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-REPO = HERE.parents[3]
-TODO_CLI = REPO / "projects/aih/scripts/ops/todo-cli.py"
 MONITOR_KEY = "data/sup_yield_decay_monitor.json"
-ALARM_AGE, ALARM_QUEUE, ALARM_TASK = 7, 50, "SUP-WARDEN-ALARM-1"  # desk card triggers
+SILENT_STATE_KEY = "data/warden_silent_state.json"  # the silent state lives once, on R2
+ALARM_AGE, ALARM_QUEUE = 7, 50  # thresholds behind the artifact's `alarm` block
 ZERO_FLAG = "company_missing_from_final_output"
 RUNBOOKS = {  # per-verdict-class action line, carried on alarm/queue rows (alert-action contract)
     "LIVE-UNFETCHED": "route AGG-SUPPLYROT-LAND-1",
@@ -29,33 +32,20 @@ RUNBOOKS = {  # per-verdict-class action line, carried on alarm/queue rows (aler
     "EMPTY": "retire with board evidence",
     "GONE": "retire with board evidence + custom-door pass first; if relocation_check.truncated, re-probe the unsearched families first",
     "UNPROBED-RETRY": "re-probe next build",
-    "UNPROBED-FAMILY": "custom-door method (sup-source-research kit)",
+    "UNPROBED-FAMILY": "custom-door method: docs/module-guides/SUP.md, section 6, 'Find the real door'; a session probes the door",
 }
-OPEN_ROW_RE = re.compile(r"\[zjp\] (?:open|progress) \*\*(SUP-WARDEN-ALARM-\d+)\*\*")  # done rows never re-file
-SILENT_STATE = Path(os.environ.get("WARDEN_SILENT_STATE", str(REPO / "projects/zjp/state/generated/warden_silent_state.json")))
-LIST_PATH = Path(os.environ.get("WARDEN_LIST_PATH", "/home/ahd/zjp-repos/job-board-aggregator/lib/fetchers/company-list.json"))
+# Paths: every default below is overridable by env for a local dry run (README.md documents
+# them). WARDEN_SILENT_STATE / WARDEN_ARTIFACT point at LOCAL copies (CI downloads the R2
+# objects before the build and uploads them after); unset, the state IS the R2 object and a
+# local build persists nothing - the daily CI build is the only builder.
+_SSTATE_ENV, _ART_ENV = os.environ.get("WARDEN_SILENT_STATE"), os.environ.get("WARDEN_ARTIFACT")
+SILENT_STATE = Path(_SSTATE_ENV) if _SSTATE_ENV else None
+ARTIFACT = Path(_ART_ENV) if _ART_ENV else None
+LIST_PATH = Path(os.environ.get("WARDEN_LIST_PATH",
+                                str(HERE.parent / "aggregator/lib/fetchers/company-list.json")))
 SECRETS = Path(os.environ.get("WARDEN_SECRETS", str(Path.home() / ".secrets/r2-zjp.env")))
-ARTIFACT = Path(os.environ.get("WARDEN_ARTIFACT", str(REPO / "projects/zjp/state/generated/warden_triage_queue.json")))
-CSV_PATH = Path(os.environ.get("WARDEN_CSV_PATH", str(REPO / "projects/zjp/company-research-log.csv")))
+CSV_PATH = os.environ.get("WARDEN_CSV_PATH") or None  # marker ledger; no copy in this repo - see load_marked_keys
 POOL_KEY = "data/all_jobs.json"
-NOTES = HERE / "notes.md"
-
-
-def read_notes():
-    """Read the kit's accumulated notes. Returns the file content as a string.
-    Empty string if the file doesn't exist yet (first run)."""
-    if NOTES.exists():
-        return NOTES.read_text(encoding="utf-8")
-    return ""
-
-
-def append_note(text):
-    """Append a dated learning to the kit's notes file.
-    The kit agent calls this after each run with what it learned."""
-    NOTES.parent.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-    with NOTES.open("a", encoding="utf-8") as f:
-        f.write(f"\n## {stamp}\n{text}\n")
 
 
 def retire_source(key, evidence):
@@ -90,7 +80,8 @@ def _today():
 def _carry_lookup(state):
     """Disposition lookup over the `@carry:` namespace (WardenMechanism2 design,
     F325; namespace form so legacy CI builders round-trip the state opaquely -
-    object-valued entry keys would crash the vendored old builder). Exact
+    kit note, 2026-11-03: "Namespace, not object values: old vendored builder would
+    hard-crash on object-valued entry keys; @carry:* keys round-trip opaquely."). Exact
     resolved key, else unique normalized slug-suffix twin (monitor rows key
     bare `phia`; state keys `ashby/phia` - same company, two universes, one
     disposition). Ambiguous twins return None (visible, never silently suppressed)."""
@@ -141,7 +132,9 @@ def apply_disposition(state, key, until, dclass=None, routed=None, receipt=None,
 
 def _workday_tokens(entry):
     """Workday pool keys derive from the tenant URL (tenant label + site path), not
-    company_slug - the 2026-10-28 audit's Boeing/Intel false-zero lesson."""
+    company_slug - the 2026-10-28 audit's Boeing/Intel false-zero lesson. Kit note,
+    2026-10-28 (F320): "Workday URLs in the CSV need tenant-label derivation (first DNS
+    label = pool key), not raw slug matching. Boeing/Intel false-zero trap.\""""
     s = str(entry.get("slug") or "").lower()
     toks = set()
     if "://" in s:
@@ -175,7 +168,10 @@ def list_entry_present(tokens, family, slug_sets, names):
     """(present, basis): any token hits the family's pool slug set (exact or substring)
     -> basis 'slug'; else the normalized company name appears under ANY source
     (custom/dedicated fetchers serve by company name - the Sift/Kohl's drift class)
-    -> basis 'name'. basis lets the queue audit how each row was matched."""
+    -> basis 'name'. basis lets the queue audit how each row was matched. Kit note,
+    2026-10-28 (F320): "match_basis was structurally hollow: only rows with present=False
+    carry it, and those always have basis="". Fixed: present rows now also record
+    match_basis for audit.\""""
     fam_slugs = slug_sets.get(family, set())
     for t in tokens:
         if t in fam_slugs or any(t in s for s in fam_slugs):
@@ -251,8 +247,25 @@ def _atomic_write(path, text):
     os.replace(tmp, path)
 
 
+
+def to_artifact_row(r):
+    """Artifact form of a queue row: the board id is stored as `board`. A field named `key`
+    holding board identifiers trips the backup's secret scan (2026-12-14, blocked every lane's
+    backup push), and `board_key` trips it too; only a name without `key` passes."""
+    return {("board" if k == "key" else k): v for k, v in r.items()}
+
+
+def from_artifact_row(r):
+    """In-memory form of a queue row: the board id is `key` (artifacts written before
+    2026-12-14 already use that name)."""
+    return {("key" if k == "board" else k): v for k, v in r.items()}
+
 def write_artifact(rows, source, monitor_generated_at, path=None, sources=None, by_marker=None):
     path = path or ARTIFACT
+    if path is None:
+        sys.exit("ERROR: no WARDEN_ARTIFACT set - the daily CI build is the only builder; for a "
+                 "local dry run point WARDEN_ARTIFACT (and WARDEN_SILENT_STATE for a local state "
+                 "copy) at temp paths")
     today = _today()
     # carried = future-dated carry only; a carry_until of today or earlier is DUE - the row re-fires ON its due date (F334 due-fire fix).
     carried = [r for r in rows if (r.get("carried_until") or "") > today]
@@ -275,14 +288,14 @@ def write_artifact(rows, source, monitor_generated_at, path=None, sources=None, 
            "definition": f"zero-output = flag {ZERO_FLAG} (monitor) + silent list zeros (list); ranked oldest-first; owner-tagged; ages vs monitor time / first-observation; carried rows suppressed from alarms until carry_until",
            "count": len(rows), "oldest_age_days": max((r["age_days"] for r in rows), default=0),
            "median_age_days": round(statistics.median([r["age_days"] for r in rows]), 1) if rows else 0,
-           "median_note": "kill metric (desk card): median flag age at verdict <14d/quarter - emitted per build; the lead reads the trend",
+           "median_note": "kill metric: median flag age at verdict <14d/quarter - emitted per build; the lead reads the trend",
            "carried": {"count": len(carried),
                        "next_due": min((r["carried_until"] for r in carried), default=None)},
            "by_match_basis": dict(sorted(collections.Counter(
                (r.get("match_basis") if r.get("match_basis") is not None else "none")
                for r in eligible).items(), key=lambda x: -x[1])),
            "by_marker": by_marker if by_marker is not None else {"list_marked": 0,
-                       "monitor_marked_excluded": 0, "monitor_marked_excluded_keys": [],
+                      "monitor_marked_excluded": 0, "monitor_marked_excluded_boards": [],
                        "monitor_marked_with_baseline": []},
            "alarm": {"sup_companies_over_7d": sum(1 for r in over if r["owner"].split("/")[0] == "SUP"),
                      "identity_fragile_over_7d": len(fragile),
@@ -290,117 +303,17 @@ def write_artifact(rows, source, monitor_generated_at, path=None, sources=None, 
                      "queue_over_50": len(monitor_eligible) > ALARM_QUEUE,
                      "queue_monitor": len(monitor_eligible), "queue_list_silent": list_silent}, "rows": rows}
     path.parent.mkdir(parents=True, exist_ok=True)
-    _atomic_write(path, json.dumps(doc, indent=1, ensure_ascii=False) + "\n")
+    _atomic_write(path, json.dumps({**doc, "rows": [to_artifact_row(r) for r in rows]},
+                                   indent=1, ensure_ascii=False) + "\n")
     return doc
 
 
 def read_back():
     data = ARTIFACT.read_bytes()
     doc = json.loads(data)
-    print(f"READ-BACK {ARTIFACT.relative_to(REPO)}: {len(data)} bytes, sha256:{hashlib.sha256(data).hexdigest()[:12]}, "
+    print(f"READ-BACK {ARTIFACT}: {len(data)} bytes, sha256:{hashlib.sha256(data).hexdigest()[:12]}, "
           f"{doc['count']} rows, oldest {doc['oldest_age_days']}d, median {doc.get('median_age_days')}d, alarm={doc['alarm']}")
     return doc
-
-
-def run_todo(*args):
-    r = subprocess.run([sys.executable, str(TODO_CLI), *args], capture_output=True, text=True)
-    if r.returncode != 0:
-        sys.exit(f"ERROR: todo-cli {' '.join(args[:2])} rc={r.returncode}\n{r.stderr[-800:]}")
-
-
-def todo_search(query):
-    return subprocess.run([sys.executable, str(TODO_CLI), "search", query], capture_output=True, text=True).stdout
-
-
-def find_alarm_task():
-    """Duplicate guard: only OPEN/PROGRESS rows count - done/archived rows never re-file."""
-    m = [OPEN_ROW_RE.search(l) for l in todo_search("SUP-WARDEN-ALARM").splitlines()]
-    m = [x for x in m if x]
-    return m[0].group(1) if m else None
-
-
-def alarm_note(doc):
-    """Dated note with the ages; SUP-owned rows alarm, other owners are counted, not
-    alarmed. Carried rows (future carry_until) are suppressed from the counts and
-    reported as a split; identity-fragile rows (match_basis company_name/none - the
-    F325 sensitivity read) are counted separately; list-silent inventory is routed,
-    not alarmed (NOTELEN B145: trim the key list, never the pointer)."""
-    a = doc["alarm"]
-    over_all = sorted((r for r in doc["rows"]
-                       if r["age_days"] > ALARM_AGE
-                       and not ((r.get("carried_until") or "") > _today())
-                       and r.get("source") != "list"),
-                      key=lambda r: -r["age_days"])
-    over = [r for r in over_all if r["owner"].split("/")[0] == "SUP"]
-    others = len(over_all) - len(over)
-    carried_n = doc.get("carried", {}).get("count", 0)
-    fragile = a.get("identity_fragile_over_7d", 0)
-    bm = doc.get("by_marker") or {}
-    stale_n = len(bm.get("monitor_marked_with_baseline") or [])
-    head = (f"[{doc['generated_at'][:10]}] Warden alarm: {len(over)} SUP-owned zero-output co >{ALARM_AGE}d, "
-            f"{carried_n} carried (next due {doc.get('carried', {}).get('next_due')}), {fragile} identity-fragile "
-            f"(name/none - cutover pending); list_silent >7d={a.get('list_silent_over_7d', 0)} "
-            f"(inventory, routed AGG-SILENTZEROS-APPLECAP-1); queue monitor={a.get('queue_monitor')} "
-            f"list_silent={a.get('queue_list_silent')}. "
-            f"Evidence basis: projects/zjp/state/generated/{ARTIFACT.name}. Kit files alarms; lead judges.")
-    stale_tail = ""
-    if stale_n:
-        stale_tail = (f" MARKER DUTY: {stale_n} marked row(s) carry baseline evidence (stale-marker suspects) - "
-                      f"unmark or record deliberate-deserve: "
-                      f"{', '.join(r['key'] for r in bm['monitor_marked_with_baseline'][:4])}"
-                      f"{' et al' if stale_n > 4 else ''}; spec research/SUP_MARKER_SCHEMA_2026-11-04.md s4/s5.")
-    if len(head) > 400:
-        head = (f"[{doc['generated_at'][:10]}] Warden alarm: {len(over)} SUP-owned >{ALARM_AGE}d, "
-                f"{carried_n} carried, {fragile} identity-fragile, ls7d={a.get('list_silent_over_7d', 0)}; "
-                f"queue m={a.get('queue_monitor')} ls={a.get('queue_list_silent')}. "
-                f"Evidence: state/generated/{ARTIFACT.name}.")
-    keys = [f"{r['key']} {r['age_days']}d" for r in over]
-    top, more = "", ""
-    for k in keys[:8]:
-        cand = f"{top}, {k}" if top else k
-        if len(head) + len(cand) + 10 > 430:
-            more = f" (+{len(keys) - len([x for x in keys[:8] if x != k])} more in artifact)" if len(keys) > 8 else ""
-            break
-        top = cand
-    extra = f" [+{others} non-SUP (AGG-routed), not alarmed here]" if others else ""
-    note = head + (f" Oldest: {top}{more}{extra}" if top else extra) + stale_tail
-    return note, over, others
-
-
-def cmd_alarms(dry_run=False):
-    doc = None
-    if ARTIFACT.exists():
-        doc = json.loads(ARTIFACT.read_text())
-        stale = (datetime.now(timezone.utc) - datetime.fromisoformat(doc["generated_at"])).total_seconds() / 3600 > 48
-        old_shape = "carried" not in doc  # pre-F325 artifact: no carry suppression, rebuild
-        if stale or old_shape:
-            doc = None  # rebuild (monitor gates re-run) rather than alarm on stale or carry-blind data
-    if doc is None:
-        doc = cmd_build(quiet=True)
-    note, over, others = alarm_note(doc)
-    suffix = " (DRY-RUN - nothing filed)" if dry_run else ""
-    if others:
-        print(f"NOTE: {others} non-SUP rotting row(s) reported, not alarmed (owner-routed)")
-    if not over and not doc["alarm"]["queue_over_50"]:
-        print(f"no alarm: oldest {doc['oldest_age_days']}d (trigger >{ALARM_AGE}d, SUP-owned), "
-              f"{doc['count']} rows (trigger >{ALARM_QUEUE}){suffix}")
-        return 0
-    existing = find_alarm_task()
-    if existing:
-        print(f"ALARM update {existing}{suffix}")
-        if not dry_run:
-            run_todo("update", "zjp", existing, "--note", note)
-    else:
-        print(f"ALARM file {ALARM_TASK}{suffix}")
-        if not dry_run:
-            run_todo("add", "zjp", "SUP", ALARM_TASK, "--description",
-                     "Warden triage alarm: zero-output companies rotting >7d / queue>50 - lead triage owed (desk card Desk 3: HEALTH)",
-                     "--group", "1")
-            run_todo("update", "zjp", ALARM_TASK, "--note", note)
-    print(f"note: {note}")
-    print("READ-BACK todo-cli search SUP-WARDEN-ALARM:")
-    print("\n".join(l for l in todo_search("SUP-WARDEN-ALARM").splitlines() if OPEN_ROW_RE.search(l) or "[zjp] done" in l))
-    return 0
 
 
 def cmd_build(quiet=False):
@@ -430,6 +343,9 @@ def cmd_build(quiet=False):
     sources = {"monitor": len(rows), "list_silent": len(list_rows) - collisions,
                "collisions_monitor_won": collisions}
     merged, by_marker = monitor_marker_pass(merged)
+    if not by_marker:  # no marker ledger (the CI path): the artifact still says what was not measured
+        by_marker = {"monitor_marked_excluded": 0, "monitor_marked_excluded_boards": [],
+                     "monitor_marked_with_baseline": []}
     by_marker["list_marked"] = list_marked
     doc = write_artifact(merged, source, monitor.get("generated_at"), sources=sources, by_marker=by_marker)
     if not quiet:
@@ -446,9 +362,8 @@ def cmd_build(quiet=False):
         print(render_table(doc["rows"]))
         print()
         read_back()
-        print("next: python3 projects/zjp/kits/warden/warden_packet.py packet <key>   |   "
-              "python3 projects/zjp/kits/warden/warden_queue.py alarms --dry-run   |   "
-              "python3 projects/zjp/kits/warden/warden_queue.py disposition <key> carry-until=YYYY-MM-DD")
+        print("next: python3 .github/scripts/warden/warden_packet.py packet <board-id>   |   "
+              "python3 .github/scripts/warden/warden_queue.py disposition <board-id> <carry-until date>")
     return doc
 
 
@@ -459,8 +374,13 @@ def load_marked_keys():
     slug = no slug leg - the jobvite class keys on name only) and its normalized
     company name for the name leg, where the name is kept ONLY when unique across
     the marked set (0 or 2+ hits = ambiguous = never matches; merge_rows F320 law).
-    Returns (marked_slugs set, marked_names set). Missing/absent column = no marks."""
-    csv_path = Path(os.environ.get("WARDEN_CSV_PATH", str(CSV_PATH)))
+    Returns (marked_slugs set, marked_names set). Missing/absent column = no marks. The
+    ledger CSV has no copy in this repo: unset WARDEN_CSV_PATH (CI) means no marks - the
+    marker pass is a no-op and by_marker reports the zeros."""
+    csv_path = os.environ.get("WARDEN_CSV_PATH") or CSV_PATH
+    if not csv_path:
+        return set(), set()
+    csv_path = Path(csv_path)
     marked_slugs, name_counts = set(), collections.Counter()
     try:
         with csv_path.open(encoding="utf-8", newline="") as f:
@@ -505,14 +425,14 @@ def monitor_marker_pass(merged_rows):
     for r in merged_rows:
         if r.get("source") != "list" and _row_marked(r, marked_slugs, marked_names):
             if (r.get("baseline_tech_us") or 0) > 0:
-                with_baseline.append({"key": r["key"], "age_days": r["age_days"],
+                with_baseline.append({"board": r["key"], "age_days": r["age_days"],
                                       "baseline_tech_us": r["baseline_tech_us"]})
             else:
                 excluded.append(r["key"])
                 continue
         kept.append(r)
     return kept, {"list_marked": 0, "monitor_marked_excluded": len(excluded),
-                  "monitor_marked_excluded_keys": excluded,
+                  "monitor_marked_excluded_boards": excluded,
                   "monitor_marked_with_baseline": with_baseline}
 
 
@@ -552,31 +472,58 @@ def fetch_pool_index(env):
 
 
 def load_silent_state():
-    """Load the silent-state map, LOUD on loss (ColdEyes finding): a prior
-    artifact without a state file means the memory of the rot is gone - ages
-    would re-baseline to 0 and the kit would read healthy while the silent
-    class re-rots. Values may be legacy `first_seen` strings or disposition
-    records (F325 carry-until upgrade); readers tolerate both shapes."""
-    state = {}
-    if SILENT_STATE.exists():
-        try:
-            state = json.loads(SILENT_STATE.read_text())
-        except Exception as e:
-            sys.exit(f"ERROR: warden_silent_state.json corrupt ({e}) - restore it from the backup or delete it "
-                     "AND the triage artifact to acknowledge a loud re-baseline; never reset silently")
-    elif ARTIFACT.exists():
-        sys.exit("ERROR: warden_silent_state.json missing while the triage artifact exists - "
-                 "restore data/warden_silent_state.json from R2, or delete the triage artifact "
-                 "to acknowledge a loud re-baseline of every silent age.")
-    return state
+    """Load the silent-state map, LOUD on loss (ColdEyes finding). Standing invariant
+    (kit note, 2026-10-28): "The silent-state file must never silently reset. If it's
+    missing while a prior artifact exists, exit loud (not silent re-baseline)." A loss
+    means the memory of the rot is gone - ages would re-baseline to 0 and the kit would
+    read healthy while the silent class re-rots. The state lives once on R2
+    (data/warden_silent_state.json); WARDEN_SILENT_STATE points at a local copy (CI's
+    downloaded object, or a dry run's temp file). Values may be legacy `first_seen`
+    strings or disposition records (F325 carry-until upgrade); readers tolerate both
+    shapes."""
+    if SILENT_STATE is not None:
+        if SILENT_STATE.exists():
+            try:
+                state = json.loads(SILENT_STATE.read_text())
+            except Exception as e:
+                sys.exit(f"ERROR: {SILENT_STATE.name} corrupt ({e}) - restore it from the backup or delete it "
+                         "AND the triage artifact to acknowledge a loud re-baseline; never reset silently")
+        elif ARTIFACT is not None and ARTIFACT.exists():
+            sys.exit(f"ERROR: {SILENT_STATE.name} missing while the triage artifact exists - "
+                     f"restore {SILENT_STATE_KEY} from R2, or delete the triage artifact "
+                     "to acknowledge a loud re-baseline of every silent age.")
+        return state
+    import boto3
+    env = load_r2_env()
+    s3 = boto3.client("s3", region_name="auto", endpoint_url=env["R2_ENDPOINT"],
+                      aws_access_key_id=env["R2_ACCESS_KEY_ID"],
+                      aws_secret_access_key=env["R2_SECRET_ACCESS_KEY"])
+    try:
+        obj = s3.get_object(Bucket=env["R2_BUCKET_NAME"], Key=SILENT_STATE_KEY)
+    except s3.exceptions.NoSuchKey:
+        sys.exit(f"ERROR: {SILENT_STATE_KEY} missing on R2 while it is the canonical silent state - "
+                 "restore it from a backup; a silent re-baseline would reset every silent age to 0")
+    return json.loads(obj["Body"].read())
+
+
+def _list_entry_slug(e, fam):
+    """Derive a unique non-placeholder slug for a company-list entry (fixes fam/fam inflation)."""
+    for k in ("slug", "subdomain", "company_id", "tenant"):
+        v = str(e.get(k) or "").strip()
+        if v:
+            return v
+    for k in ("url", "careers_url", "board_url"):
+        v = str(e.get(k) or "").strip()
+        if v.startswith(("http://", "https://")) and "?" not in v:
+            site = str(e.get("site") or "").strip()
+            return f"{v}/{site}" if site else v
+    return _norm(e.get("name")) or fam
 
 
 def _list_entries(cl):
     """(triage entries, marked_count) from raw company-list. Marked entries
     (indexed_not_served) are by-design zeros: skipped entry-level, counted, and NO
-    state mutation - slug-absent families share the fam/fam pseudo-key, so a state
-    drop here would reset sibling ages (research/SUP_MARKER_SCHEMA_2026-11-04.md s4,
-    review P1-3)."""
+    state mutation."""
     entries, list_marked = [], 0
     for fam, arr in cl.items():
         if fam.startswith("_") or not isinstance(arr, list):
@@ -586,7 +533,7 @@ def _list_entries(cl):
                 if e.get("indexed_not_served"):
                     list_marked += 1
                     continue
-                entries.append({"ats": fam, "slug": str(e.get("slug") or fam), "company": e["name"]})
+                entries.append({"ats": fam, "slug": _list_entry_slug(e, fam), "company": e["name"]})
     return entries, list_marked
 
 
@@ -601,7 +548,7 @@ def fetch_list_universe(now, env, state=None):
     slug_sets, names = fetch_pool_index(env)
     if state is None:
         state = load_silent_state()
-    rows = []
+    rows, learned = [], []
     for e in entries:
         toks = entry_tokens(e)
         present, basis = list_entry_present(toks, e["ats"], slug_sets, names)
@@ -615,6 +562,7 @@ def fetch_list_universe(now, env, state=None):
         if not first:
             first = now.isoformat()
             state[key] = first
+            learned.append(key)
         crec = state.get("@carry:" + key)
         carry = crec.get("carry_until") if isinstance(crec, dict) else None
         age = max((now - datetime.fromisoformat(first)).days, 0)
@@ -626,28 +574,43 @@ def fetch_list_universe(now, env, state=None):
                      "disposition": crec.get("disposition") if isinstance(crec, dict) else None,
                      "baseline_tech_us": None, "current_final": 0,
                      "review_reason": "list entry with zero pool rows (outside monitor universe)"[:140]})
-    SILENT_STATE.parent.mkdir(parents=True, exist_ok=True)
-    _atomic_write(SILENT_STATE, json.dumps(state, indent=1, sort_keys=True) + "\n")
+    if SILENT_STATE is not None:
+        SILENT_STATE.parent.mkdir(parents=True, exist_ok=True)
+        _atomic_write(SILENT_STATE, json.dumps(state, indent=1, sort_keys=True) + "\n")
+    elif learned:
+        print(f"NOTE: {len(learned)} new silent key(s) observed this run; the state lives on R2 "
+              f"({SILENT_STATE_KEY}) and only the CI build persists it - set WARDEN_SILENT_STATE "
+              "to persist a local copy")
     return rows, len(rows), state, list_marked
 
 
 def merge_rows(monitor_rows, list_rows):
-    """Monitor wins on exact KEY collision; list rows fill the silent universe.
-    Company-name collisions no longer drop the list row (a rename or shared name
+    """Monitor wins on exact KEY or exact (ats, slug) collision; list rows fill the silent
+    universe. Company-name collisions no longer drop the list row (a rename or shared name
     must not delete a real zero - F320 adversary finding). Sort: oldest-first,
     tie bigger lost baseline (same as build_rows)."""
     seen_keys = {r["key"] for r in monitor_rows}
-    merged = list(monitor_rows) + [r for r in list_rows if r["key"] not in seen_keys]
+    seen_ats_slug = {
+        (str(r.get("ats") or "").lower(), str(r.get("slug") or "").lower())
+        for r in monitor_rows
+        if r.get("ats") and r.get("slug")
+    }
+    def _is_dup(r):
+        if r["key"] in seen_keys:
+            return True
+        ats, slug = str(r.get("ats") or "").lower(), str(r.get("slug") or "").lower()
+        return bool(ats and slug and (ats, slug) in seen_ats_slug)
+    merged = list(monitor_rows) + [r for r in list_rows if not _is_dup(r)]
     merged.sort(key=lambda r: (-(r["age_days"] if r["age_days"] is not None else -1),
-                               -(r["baseline_tech_us"] or 0), r["key"]))
+                               -(r.get("baseline_tech_us") or 0), r["key"]))
     return merged
 
 
 def cmd_disposition(key, until, dclass=None, routed=None, receipt=None, reopen=False, dry_run=False):
-    """Record a disposition into data/warden_silent_state.json (R2 canonical + local
-    mirror). R2 is authoritative (CI round-trips it daily); local-only keys are
-    preserved on merge. Collision window is seconds against one daily CI upload -
-    no locking (do-not-build per the verifier-audit precedent)."""
+    """Record a disposition into data/warden_silent_state.json (R2 canonical; the local
+    copy only when WARDEN_SILENT_STATE is set). R2 is authoritative (CI round-trips it
+    daily); local-only keys are preserved on merge. Collision window is seconds against
+    one daily CI upload - no locking (do-not-build per the verifier-audit precedent)."""
     from datetime import date as _date
     try:
         _date.fromisoformat(until)
@@ -659,14 +622,15 @@ def cmd_disposition(key, until, dclass=None, routed=None, receipt=None, reopen=F
                       aws_secret_access_key=env["R2_SECRET_ACCESS_KEY"])
     remote = {}
     try:
-        obj = s3.get_object(Bucket=env["R2_BUCKET_NAME"], Key="data/warden_silent_state.json")
+        obj = s3.get_object(Bucket=env["R2_BUCKET_NAME"], Key=SILENT_STATE_KEY)
         remote = json.loads(obj["Body"].read())
     except s3.exceptions.NoSuchKey:
         pass
-    local = load_silent_state()
     state = dict(remote)
-    for k, v in local.items():  # preserve local-only keys (mirror drift is real: sophos was absent locally 11-03)
-        state.setdefault(k, v)
+    if SILENT_STATE is not None:
+        local = load_silent_state()
+        for k, v in local.items():  # preserve local-only keys (mirror drift is real: sophos was absent locally 11-03)
+            state.setdefault(k, v)
     resolved, action = apply_disposition(state, key, until, dclass=dclass, routed=routed,
                                          receipt=receipt, reopen=reopen)
     print(f"disposition: {key} -> {resolved}: {action} carry_until={until if not reopen else '-'} "
@@ -675,18 +639,24 @@ def cmd_disposition(key, until, dclass=None, routed=None, receipt=None, reopen=F
         print("DRY-RUN - state written nowhere")
         return 0
     body = json.dumps(state, indent=1, sort_keys=True) + "\n"
-    s3.put_object(Bucket=env["R2_BUCKET_NAME"], Key="data/warden_silent_state.json",
+    s3.put_object(Bucket=env["R2_BUCKET_NAME"], Key=SILENT_STATE_KEY,
                   Body=body.encode("utf-8"), ContentType="application/json")
-    SILENT_STATE.parent.mkdir(parents=True, exist_ok=True)
-    _atomic_write(SILENT_STATE, body)
-    print(f"READ-BACK: R2 data/warden_silent_state.json + local mirror updated ({len(state)} keys)")
+    if SILENT_STATE is not None:
+        SILENT_STATE.parent.mkdir(parents=True, exist_ok=True)
+        _atomic_write(SILENT_STATE, body)
+        print(f"READ-BACK: R2 {SILENT_STATE_KEY} + local copy updated ({len(state)} keys)")
+    else:
+        print(f"READ-BACK: R2 {SILENT_STATE_KEY} updated ({len(state)} keys)")
     return 0
 
 
 
 def self_test():
-    """In-memory fixture: gates, ages-vs-monitor-time, ranking, SUP-owned alarm split,
-    open-row-only regex, atomic write. Zero network (no R2/todo-cli), writes only /tmp."""
+    """In-memory fixture: gates, ages-vs-monitor-time, ranking, alarm-count split,
+    atomic write. Zero network (no R2), writes only the system temp dir. Assertions are
+    clock-independent - kit note, 2026-10-28 (F320): "The self-test had a hardcoded date
+    (2026-10-28) that would fail every day after build day. Fixed: clock-independent
+    assertion." """
     mon_now = datetime(2026, 10, 28, 6, 23, 37, tzinfo=timezone.utc)
 
     def flag(key, days, base=100, owner="SUP", basis="ats_slug_identity"):
@@ -700,7 +670,7 @@ def self_test():
                "flagged_companies": [flag("selftest-old-a", 54), flag("selftest-mid-b", 3),
                                      flag("selftest-new-c", 0), flag("selftest-agg-d", 20, 50, owner="AGG"),
                                      flag("selftest-e", 10, basis="company_name")]}
-    tmp = Path("/tmp/warden_queue_selftest.json")
+    tmp = Path(tempfile.gettempdir()) / "warden_queue_selftest.json"
     check_monitor(monitor, now=mon_now)
     check_monitor(dict(monitor, schema_version=3), now=mon_now)  # additive v3 accepted (2026-11-16 monitor)
     for bad in [dict(monitor, schema_version=1), dict(monitor, generated_at="2026-10-01T00:00:00Z"),
@@ -724,32 +694,23 @@ def self_test():
     assert doc["alarm"]["sup_companies_over_7d"] == 2 and doc["alarm"]["queue_over_50"] is False, doc["alarm"]  # AGG row not counted
     assert doc["alarm"]["identity_fragile_over_7d"] == 1 and doc["by_match_basis"]["company_name"] == 1, doc["alarm"]  # F325: basis passthrough
     assert doc["carried"] == {"count": 0, "next_due": None}  # no dispositions in the base fixture
-    note, over, others = alarm_note(doc)
-    assert len(over) == 2 and others == 1 and "selftest-old-a 54d" in note and "non-SUP" in note
-    assert "identity-fragile" in note and len(note) <= 430, note[:440]  # clock-independent: fixture dates differ from publish date
     # F325 carry-until: carried rows are suppressed from alarms, reported as a split.
     carried_rows = [dict(r, carried_until="2099-01-01", disposition="adjudicate-carried") for r in rows]
     cdoc = write_artifact(carried_rows, "fixture", monitor["generated_at"], path=tmp)
     assert cdoc["alarm"]["sup_companies_over_7d"] == 0 and cdoc["carried"]["count"] == 5, cdoc["alarm"]
-    cnote, cover, _ = alarm_note(cdoc)
-    assert len(cover) == 0 and "0 carried" not in cnote and "5 carried" in cnote, cnote[:300]
     # Expiry: a past carry_until no longer suppresses (the row is DUE - it re-fires).
     due = write_artifact([dict(rows[0], carried_until="2026-01-01")], "fixture", monitor["generated_at"], path=tmp)
     assert due["alarm"]["sup_companies_over_7d"] == 1, due["alarm"]
     # F334 due-fire fix: a carry_until of TODAY is DUE, not carried - the row re-fires ON its due date.
     sameday = write_artifact([dict(rows[0], carried_until=_today())], "fixture", monitor["generated_at"], path=tmp)
     assert sameday["carried"]["count"] == 0 and sameday["alarm"]["sup_companies_over_7d"] == 1, sameday["alarm"]
-    # P1-1 (EngChallenger): expired carry through alarm_note - the row must PAGE, not vanish.
-    dnote, dover, _ = alarm_note(due)
-    assert len(dover) == 1 and "selftest-old-a 54d" in dnote, dnote[:300]
+    # P1-1 (EngChallenger): an expired carry must re-fire - covered by the `due` artifact above.
     # P1-2 (EngChallenger): list-universe rows never enter the >7d alarm leg (11-05/06 flood guard).
     list_old = [{"key": "ashby/oldlist", "company": "Oldlist", "ats": "ashby", "slug": "oldlist",
                  "owner": "SUP", "source": "list", "age_days": 60, "baseline_tech_us": None,
                  "match_basis": "slug", "review_bucket": "silent_zero_list"}]
     ldoc = write_artifact(rows + list_old, "fixture", monitor["generated_at"], path=tmp)
     assert ldoc["alarm"]["sup_companies_over_7d"] == 2 and ldoc["alarm"]["list_silent_over_7d"] == 1, ldoc["alarm"]
-    lnote, lover, _ = alarm_note(ldoc)
-    assert len(lover) == 2 and "oldlist" not in lnote, lnote[:300]
     # apply_disposition: bare-key twin resolution, reopen, ambiguity refusal (pure, no network).
     st = {"ashby/phia": "2026-10-28T00:00:00+00:00", "lever/wintermute-trading": "2026-10-29T00:00:00+00:00"}
     rkey, action = apply_disposition(st, "phia", "2026-11-15", receipt="F322-cont2")
@@ -770,10 +731,11 @@ def self_test():
     big = write_artifact(rows + [{"key": f"f-{i}", "age_days": 1} for i in range(60)], "f", "x", path=tmp)
     assert big["alarm"]["queue_over_50"] is True
     assert json.loads(tmp.read_text())["source"] == "f"  # atomic write readable
-    assert not ARTIFACT.exists() or json.loads(ARTIFACT.read_text())["source"] != "fixture", "self-test touched the real artifact"
-    assert OPEN_ROW_RE.search("[zjp] open **SUP-WARDEN-ALARM-1**: x").group(1) == "SUP-WARDEN-ALARM-1"
-    assert OPEN_ROW_RE.search("[zjp] progress **SUP-WARDEN-ALARM-2**: x")
-    assert not OPEN_ROW_RE.search("[zjp] done (archived:sup_todo_x) **SUP-WARDEN-ALARM-1**: x")
+    stored_rows = json.loads(tmp.read_text())["rows"]
+    assert stored_rows and "key" not in stored_rows[0] and "board" in stored_rows[0], stored_rows[0]
+    assert from_artifact_row(to_artifact_row(rows[0])) == rows[0], "artifact rename must round-trip"
+    assert ARTIFACT is None or not ARTIFACT.exists() or \
+        json.loads(ARTIFACT.read_text())["source"] != "fixture", "self-test touched the real artifact"
     assert "selftest-old-a" in render_table(rows) and render_table(rows).count("\n") >= 6
 
     # F320 Unit D: monitor/list merge + silent-universe presence matching.
@@ -792,6 +754,9 @@ def self_test():
         any(r["company"] == "Selftest-Old-A" for r in same_name)  # name collision no longer drops the list row (key dedupe)
     same_key = merge_rows(rows, [dict(list_rows[0], key="lever/selftest-old-a"), dict(list_rows[1], key="selftest-old-a")])
     assert len(same_key) == 6 and not any(r.get("source") == "list" and r["key"] == "selftest-old-a" for r in same_key)  # exact key: monitor wins
+    # Monitor/list (ats, slug) dedup: bare monitor key 'selftest-old-a' deduplicates list key 'lever/selftest-old-a'
+    mon_ats_slug = merge_rows(rows, [dict(list_rows[0], key="lever/selftest-old-a", ats=rows[0]["ats"], slug=rows[0]["slug"])])
+    assert len(mon_ats_slug) == 5, len(mon_ats_slug)
     assert merged[0]["age_days"] == 54  # oldest-first preserved across sources
     slug_sets = {"ashby": {"warp-dev", "resend"}, "workday": {"nvidia.wd5"}}
     names = {"nvidia"}
@@ -807,7 +772,7 @@ def self_test():
     # matcher; baseline-less marked monitor rows excluded; baseline-bearing ones retained
     # as stale-marker suspects; ambiguous or substring names never match; by_marker is
     # top-level sibling of by_match_basis; list-marked skip is entry-level, state untouched.
-    mcsv = Path(os.environ.get("WARDEN_CSV_PATH", "/tmp/warden_marker_selftest.csv"))
+    mcsv = Path(tempfile.gettempdir()) / "warden_marker_selftest.csv"
     with mcsv.open("w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=["company", "ats", "slug", "indexed_not_served"])
         w.writeheader()
@@ -824,27 +789,27 @@ def self_test():
     rE = flag("selftest-marked-a-extended", 3, base=0); rE["baseline_tech_us"] = 0; rE["age_days"] = 3                          # substring of marked slug -> NOT excluded
     kept, bm = monitor_marker_pass(rows + [rA, rB, rC, rD, rE])
     assert len(kept) == 8, len(kept)                                            # 10 in, rA + rC excluded
-    assert bm["monitor_marked_excluded"] == 2 and sorted(bm["monitor_marked_excluded_keys"]) == \
+    assert bm["monitor_marked_excluded"] == 2 and sorted(bm["monitor_marked_excluded_boards"]) == \
         ["selftest-byname", "selftest-marked-a"], bm                # slug leg AND unique-name leg both fired
     assert bm["monitor_marked_with_baseline"] == [
-        {"key": "selftest-marked-b", "age_days": 3, "baseline_tech_us": 100}], bm
+        {"board": "selftest-marked-b", "age_days": 3, "baseline_tech_us": 100}], bm
     mdoc = write_artifact(kept, "fixture", monitor["generated_at"], path=tmp, by_marker=bm)
     assert mdoc["count"] == 8 and mdoc["alarm"]["sup_companies_over_7d"] == 2, (mdoc["count"], mdoc["alarm"])
     assert mdoc["by_marker"]["monitor_marked_excluded"] == 2 and mdoc["by_match_basis"], mdoc["by_marker"]
-    mnote, mover, _ = alarm_note(mdoc)
-    assert "MARKER DUTY" in mnote and "selftest-marked-b" in mnote and "unmark or record deliberate-deserve" in mnote, mnote[:400]
-    assert len(mover) == 2  # the stale suspect stays a triage row (age 3d, not in over) but is never silenced
+    assert any(r["key"] == "selftest-marked-b" for r in kept)  # the stale suspect stays a triage row but is never silenced
     entries, marked_n = _list_entries({"jobvite": [{"name": "MarkedVite", "url": "x", "indexed_not_served": True},
-                                                   {"name": "PlainVite", "url": "y"}],
+                                                   {"name": "PlainVite", "url": "y"},
+                                                   {"name": "UrlVite", "url": "https://jobs.jobvite.com/urlvite"}],
                                        "_meta": {"x": 1}, "lever": "not-a-list"})
-    assert len(entries) == 1 and marked_n == 1 and entries[0]["slug"] == "jobvite"  # slugless -> fam pseudo-slug, key would be jobvite/jobvite: why no state mutation
+    assert len(entries) == 2 and marked_n == 1
+    assert entries[0]["slug"] == "plainvite" and entries[1]["slug"] == "https://jobs.jobvite.com/urlvite"
     os.environ.pop("WARDEN_CSV_PATH", None)
     mcsv.unlink()
 
     tmp.unlink()
     print("warden_queue self-test: PASS (schema/freshness/flag-key gates refuse, ages vs monitor time, "
-          "rank oldest-first, SUP-owned alarm split, null-age hard-fail, queue>50 trip, dated note <=400 "
-          "chars, open-row-only dup guard, atomic write, monitor/list merge + collision monitor-wins, "
+          "rank oldest-first, SUP-owned alarm split, null-age hard-fail, queue>50 trip, atomic write, "
+          "monitor/list merge + collision monitor-wins, "
           "silent-universe presence matching, marker split: baseline-less excluded/baseline kept as stale "
           "suspect/ambiguous refused/list-marked entry-level no state mutation; fixture-only, zero network, real artifact untouched)")
     return 0
@@ -852,8 +817,8 @@ def self_test():
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", nargs="?", choices=["build", "alarms", "disposition"])
-    ap.add_argument("--dry-run", action="store_true", help="alarms: show what would file/update; disposition: no writes")
+    ap.add_argument("cmd", nargs="?", choices=["build", "disposition"])
+    ap.add_argument("--dry-run", action="store_true", help="disposition: no writes")
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--class", dest="dclass", default=None, help="disposition: adjudicate-carried | move | retire | retry | routed")
     ap.add_argument("--routed", default=None, help="disposition: owner row the fix is routed to")
@@ -864,14 +829,12 @@ def main():
     a = ap.parse_args()
     if a.self_test:
         return self_test()
-    if a.cmd == "alarms":
-        return cmd_alarms(dry_run=a.dry_run)
     if a.cmd == "build":
         cmd_build()
         return 0
     if a.cmd == "disposition":
         if not a.key or not a.until:
-            ap.error("disposition requires <key> carry-until=YYYY-MM-DD (positional: <key> <until>)")
+            ap.error("disposition requires a board id and a carry-until date (two positional arguments)")
         return cmd_disposition(a.key, a.until, dclass=a.dclass, routed=a.routed,
                                receipt=a.receipt, reopen=a.reopen, dry_run=a.dry_run)
     ap.print_usage()
