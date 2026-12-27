@@ -19,7 +19,14 @@ on:
         required: false
         default: ''
   schedule:
-    - cron: '41 * * * *'
+    # AGG-JAZZHR-PERRUN-TRIAL-1 (2026-12-27): the lane's door is shut on the runner.
+    # Detail pages answer HTTP 200 shells without the JobPosting data (0 of 3
+    # healthy in the 19:43Z run of 12-27), and six fixes on that door since 10-06
+    # left 16 pool rows and 1,283 postings waiting behind the same retried URLs.
+    # The hourly run is retired to this weekly probe. The lane returns to hourly
+    # when this probe reads whole pages (healthy_yield at or above 50 percent with
+    # rows written) on seven probes in a row.
+    - cron: '41 6 * * 1'
 concurrency:
   group: fetch-jazzhr-supplemental
   cancel-in-progress: false
