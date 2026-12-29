@@ -765,7 +765,7 @@ jobs:
         RUN_URL="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
         TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
         MSG="⚠️ **AGG Freshness SLA breached**\n${REASON}\n• Run: ${RUN_URL}\n• Time: ${TS}"
-        PAYLOAD=$(printf '{"content":"%s"}' "$MSG")
+        PAYLOAD=$(node -e 'process.stdout.write(JSON.stringify({ content: process.argv[1] }))' "$MSG")
         curl -sf -X POST "https://discord.com/api/v10/channels/${CHANNEL_ID}/messages" \
           -H "Authorization: Bot ${DISCORD_TOKEN}" \
           -H "Content-Type: application/json" \

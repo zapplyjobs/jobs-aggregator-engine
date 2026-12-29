@@ -45,7 +45,7 @@ case "$STATUS" in
   *) KIND="Pipeline Failure" ;;
 esac
 MSG="🚨 **${KIND}**\n${DETAIL:-Check logs.}\n• Run: ${RUN_URL}\n• Time: ${TS}"
-PAYLOAD=$(printf '{"content":"%s"}' "$MSG")
+PAYLOAD=$(node -e 'process.stdout.write(JSON.stringify({ content: process.argv[1] }))' "$MSG")
 HTTP=$("${CURL:-curl}" -s -o /dev/null -w '%{http_code}' -X POST "https://discord.com/api/v10/channels/${CHANNEL_ID}/messages" \
   -H "Authorization: Bot ${DISCORD_TOKEN}" \
   -H "Content-Type: application/json" \
