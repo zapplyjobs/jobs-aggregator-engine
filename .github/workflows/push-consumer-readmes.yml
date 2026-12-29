@@ -135,6 +135,9 @@ jobs:
           // OUT-TIER2-BOARDCONCENTRATION-1: SUP Tier-2 employer shelf list (classification authority)
           try { await r2.downloadToFile('sup_tier2_employers.json', '.github/data/sup_tier2_employers.json'); console.log('✅ Downloaded sup_tier2_employers.json'); }
           catch (e) { console.log('ℹ️ sup_tier2_employers.json not on R2 — Tier-2 filters fail open (retail board empty, broad boards unfiltered)'); }
+          // AGG-AUDIT-SCOPE-1 (J3): the previous published counts, so the generator's count-drop alarm compares against them
+          try { await r2.downloadToFile('board-counts.json', '.github/data/board-counts.json'); console.log('✅ Downloaded previous board-counts.json (the drop alarm baseline)'); }
+          catch (e) { console.log('ℹ️ no previous board-counts.json on R2 — the drop alarm starts fresh this run'); }
         }
         main().catch(e => { console.error('❌ R2 download failed:', e.message); process.exit(1); });
         "

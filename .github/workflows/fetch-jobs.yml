@@ -656,8 +656,10 @@ jobs:
     # wave-linked from jobs-data-2026/enrich-jobs.yml AFTER enrichment completes
     # (INF-CONSUMER-PUSH-ENRICH-RACE-1). Fetching here used PREVIOUS-cycle enriched_jobs
     # (enrich takes ~5min, this ran seconds after dispatching it) -> consumers got stale
-    # visa/skills. board-counts upload moved with it. Monitoring: check-03 (consumer-failed)
-    # alerts if the post-enrich push misses + consumer repos go stale.
+    # visa/skills. board-counts upload moved with it. Monitoring: the publisher writes
+    # publish-status.json every run (failed boards, timestamp); the AGG lane check reads its age
+    # and its failures at every session start (AGG-AUDIT-SCOPE-1, J3). No CI check reads it:
+    # check-03 (consumer-failed) was retired 2026-11-28.
 
 
     # AGG-REDUNDANT-COLLECTMETRICS-DISPATCH-2: collect-metrics dispatch REMOVED here —
@@ -769,37 +771,15 @@ jobs:
           -H "Content-Type: application/json" \
           -d "$PAYLOAD" || echo "Freshness Discord alert failed (non-blocking)"
 
-    - name: Notify on failure
-      if: failure()
+    - name: Notify on failure, cancellation or time-out (AGG-NOTIFY-TIMEOUT-FROM-INF-1)
+      if: always()
       env:
         DISCORD_TOKEN: ${{ secrets.DISCORD_TEAM_TOKEN }}
         CHANNEL_ID: ${{ secrets.DISCORD_PIPELINE_ALERT_CHANNEL_ID }}
-      run: |
-        echo "❌ Workflow failed - check logs above"
-        echo "Last 30 lines of fetch log:"
-        tail -30 .github/logs/fetch.log || echo "No log file"
-
-        # Send Discord alert (INF-ALERT-5)
-        RUN_URL="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
-        TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-        DETAIL=""
-        if [ -d ".github/scripts/aggregator" ]; then
-          FC=$(find .github/scripts/aggregator -type f | wc -l)
-          if [ "$FC" -lt 30 ]; then DETAIL="Aggregator submodule: only $FC files."; fi
-          for f in company-list.json tag-engine.js workday.js; do
-            if ! find .github/scripts/aggregator -name "$f" -type f -print -quit | grep -q .; then
-              DETAIL="${DETAIL} Missing: $f."
-            fi
-          done
-        else
-          DETAIL="Aggregator submodule directory MISSING."
-        fi
-        MSG="🚨 **Pipeline Failure**\n${DETAIL:-Check logs.}\n• Run: ${RUN_URL}\n• Time: ${TS}"
-        PAYLOAD=$(printf '{"content":"%s"}' "$MSG")
-        curl -sf -X POST "https://discord.com/api/v10/channels/${CHANNEL_ID}/messages" \
-          -H "Authorization: Bot ${DISCORD_TOKEN}" \
-          -H "Content-Type: application/json" \
-          -d "$PAYLOAD" || echo "Discord alert failed (non-blocking)"
+        JOB_STATUS: ${{ job.status }}
+        RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        FETCH_LOG: .github/logs/fetch.log
+      run: bash .github/scripts/notify-run-failure.sh
 
     # Heartbeat moved earlier (after R2 upload) to reduce cycle time (AGG-RUNTIME-ALERT-1)
     # READMEs + archive now run after the heartbeat — they don't block the next run.
