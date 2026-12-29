@@ -764,7 +764,7 @@ jobs:
         REASON=$(node -e "try{console.log(require('./'+process.argv[1]).reason||'breached')}catch{console.log('breached')}" "$STATUS" 2>/dev/null)
         RUN_URL="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
         TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-        MSG="⚠️ **AGG Freshness SLA breached**\n${REASON}\n• Run: ${RUN_URL}\n• Time: ${TS}"
+        MSG=$(printf '⚠️ **AGG Freshness SLA breached**\n%s\n• Run: %s\n• Time: %s' "$REASON" "$RUN_URL" "$TS")
         PAYLOAD=$(node -e 'process.stdout.write(JSON.stringify({ content: process.argv[1] }))' "$MSG")
         curl -sf -X POST "https://discord.com/api/v10/channels/${CHANNEL_ID}/messages" \
           -H "Authorization: Bot ${DISCORD_TOKEN}" \

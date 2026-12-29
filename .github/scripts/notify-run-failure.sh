@@ -44,7 +44,7 @@ case "$STATUS" in
   cancelled) KIND="Pipeline run cancelled or timed out" ;;
   *) KIND="Pipeline Failure" ;;
 esac
-MSG="🚨 **${KIND}**\n${DETAIL:-Check logs.}\n• Run: ${RUN_URL}\n• Time: ${TS}"
+MSG=$(printf '🚨 **%s**\n%s\n• Run: %s\n• Time: %s' "$KIND" "${DETAIL:-Check logs.}" "$RUN_URL" "$TS")
 PAYLOAD=$(node -e 'process.stdout.write(JSON.stringify({ content: process.argv[1] }))' "$MSG")
 HTTP=$("${CURL:-curl}" -s -o /dev/null -w '%{http_code}' -X POST "https://discord.com/api/v10/channels/${CHANNEL_ID}/messages" \
   -H "Authorization: Bot ${DISCORD_TOKEN}" \
