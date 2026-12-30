@@ -2,31 +2,20 @@ name: Supplemental Ingest 2
 
 on:
   workflow_dispatch:
-    # A348 dose-ladder (AM-10): dose runs dispatch THIS workflow from the
-    # agg-jazzhr-feed-path branch; inputs override the env pair below. No new
-    # workflow file; the hourly cron on main ignores inputs (defaults).
+    # AGG-JAZZHR-PERRUN-TRIAL-1 (2026-12-30): the branch proof. Dispatch with dry_run=1
+    # and the producer reads every listed board from the runner and uploads nothing;
+    # the run log carries each board's status and row count. The hourly cron ignores it.
     inputs:
-      detail_pacing_ms:
-        description: 'Dose-run detail pacing override (ms); empty = env default'
+      dry_run:
+        description: "'1' = read every board and upload nothing (the run log is the proof)"
         required: false
-        default: ''
-      detail_budget:
-        description: 'Dose-run detail budget override; empty = env default (0 = zero detail fetches, P0 class)'
-        required: false
-        default: ''
-      control_url:
-        description: 'AM-9 single-shot control URL (judgment-only run: no state/artifact writes, no uploads)'
-        required: false
-        default: ''
+        default: '0'
   schedule:
-    # AGG-JAZZHR-PERRUN-TRIAL-1 (2026-12-27): the lane's door is shut on the runner.
-    # Detail pages answer HTTP 200 shells without the JobPosting data (0 of 3
-    # healthy in the 19:43Z run of 12-27), and six fixes on that door since 10-06
-    # left 16 pool rows and 1,283 postings waiting behind the same retried URLs.
-    # The hourly run is retired to this weekly probe. The lane returns to hourly
-    # when this probe reads whole pages (healthy_yield at or above 50 percent with
-    # rows written) on seven probes in a row.
-    - cron: '41 6 * * 1'
+    # AGG-JAZZHR-PERRUN-TRIAL-1 (2026-12-30): the export-feed door, one request a listed
+    # board. Hourly again; the weekly probe of 2026-12-27 to 12-30 covered the detail
+    # door's retirement (its pages answered shells on the runner; 16 pool rows against
+    # the feed's 1,453 postings).
+    - cron: '41 * * * *'
 concurrency:
   group: fetch-jazzhr-supplemental
   cancel-in-progress: false
@@ -42,13 +31,7 @@ jobs:
       SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
       SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
       NODE_OPTIONS: --max-old-space-size=4096
-      # A348 cutover 2026-11-22 + pre-authorized halving same-day: healthy_yield_low
-      # fired 3-consecutive at 03:43Z (22 consecutive LOWs by 22:43Z, 1/5 plateau);
-      # budget 10 -> 5 per the degradation rule (env-only, rollback-class;
-      # pacing stays 2500 - R2-measured 2,577ms/detail).
-      JAZZHR_DETAIL_PACING_MS: ${{ github.event.inputs.detail_pacing_ms || '2500' }}
-      JAZZHR_DETAIL_BUDGET: ${{ github.event.inputs.detail_budget || '5' }}
-      JAZZHR_CONTROL_URL: ${{ github.event.inputs.control_url || '' }}
+      JAZZHR_DRY_RUN: ${{ github.event.inputs.dry_run || '0' }}
 
     steps:
       - name: Checkout repository
@@ -91,6 +74,8 @@ jobs:
       - name: Create data directory
         run: mkdir -p .github/data
 
+      # The artifact is a full snapshot each run (the producer writes jobs and metadata);
+      # only the lane state (the previous run's board counts and a 429's rest) is carried.
       - name: Seed JazzHR lane state from R2
         env:
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
@@ -100,15 +85,10 @@ jobs:
         run: |
           node -e "
           const { createR2Client } = require('./.github/scripts/aggregator/lib/storage/r2-client');
-          async function downloadMaybe(r2, key, file) {
-            const result = await r2.downloadToFile(key, file);
-            console.log((result ? 'R2_OK' : 'R2_MISS') + ' ' + key);
-          }
           (async () => {
             const r2 = createR2Client({ prefix: 'data/' });
-            await downloadMaybe(r2, 'jazzhr-lane-state.json', '.github/data/jazzhr-lane-state.json');
-            await downloadMaybe(r2, 'supplemental-jazzhr-jobs.json', '.github/data/supplemental-jazzhr-jobs.json');
-            await downloadMaybe(r2, 'supplemental-jazzhr-metadata.json', '.github/data/supplemental-jazzhr-metadata.json');
+            const result = await r2.downloadToFile('jazzhr-lane-state.json', '.github/data/jazzhr-lane-state.json');
+            console.log((result ? 'R2_OK' : 'R2_MISS') + ' jazzhr-lane-state.json');
           })().catch(e => { console.error('seed failed', e.message); process.exit(1); });
           "
 
