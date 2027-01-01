@@ -52,13 +52,25 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Seed stale candidate history from Storage
+      - name: Seed stale candidate history from R2 (canonical, Storage fallback)
         env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
         run: |
-          curl -sf -H "Authorization: Bearer $SUPABASE_SERVICE_ROLE_KEY" "$SUPABASE_URL/storage/v1/object/pipeline-data/stale-job-history.json" -o stale-job-history.prev.json 2>/dev/null && echo "seeded stale-job-history.prev" || echo "no prior stale-job-history"
-          curl -sf -H "Authorization: Bearer $SUPABASE_SERVICE_ROLE_KEY" "$SUPABASE_URL/storage/v1/object/pipeline-data/jobs-metadata.json" -o jobs-metadata.json 2>/dev/null && echo "seeded jobs-metadata" || echo "no prior jobs-metadata"
+          if aws s3 cp "s3://${R2_BUCKET_NAME}/data/stale-job-history.json" stale-job-history.prev.json --endpoint-url "${R2_ENDPOINT}" --region auto 2>/dev/null; then
+            echo "seeded stale-job-history.prev from R2"
+          else
+            curl -sf -H "Authorization: Bearer $SUPABASE_SERVICE_ROLE_KEY" "$SUPABASE_URL/storage/v1/object/pipeline-data/stale-job-history.json" -o stale-job-history.prev.json 2>/dev/null && echo "seeded stale-job-history.prev from Storage fallback" || echo "no prior stale-job-history"
+          fi
+          if aws s3 cp "s3://${R2_BUCKET_NAME}/data/jobs-metadata.json" jobs-metadata.json --endpoint-url "${R2_ENDPOINT}" --region auto 2>/dev/null; then
+            echo "seeded jobs-metadata from R2"
+          else
+            curl -sf -H "Authorization: Bearer $SUPABASE_SERVICE_ROLE_KEY" "$SUPABASE_URL/storage/v1/object/pipeline-data/jobs-metadata.json" -o jobs-metadata.json 2>/dev/null && echo "seeded jobs-metadata from Storage fallback" || echo "no prior jobs-metadata"
+          fi
 
       - name: Run AGG link health sample
         id: link-health
