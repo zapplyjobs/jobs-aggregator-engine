@@ -3,7 +3,7 @@ name: Supplemental Ingest 5
 on:
   workflow_dispatch:
   schedule:
-    - cron: '23 * * * *'
+    - cron: '47 * * * *'  # Staggered off :23 to avoid collision with fetch-supplemental-3.yml (:23) and refresh-tag-aspect.yml (:08/:23/:38/:53)
 concurrency:
   group: fetch-phenom-supplemental
   cancel-in-progress: false
